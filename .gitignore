@@ -12,3 +12,8 @@ dist/
 
 .tools/
 .gh-config/
+
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
