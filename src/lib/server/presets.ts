@@ -27,11 +27,49 @@ export interface PresetPostRow {
 	group_post_count?: number;
 	group_has_verified?: boolean;
 	group_representative_id?: string;
+	like_count?: number;
+	is_edit_derived?: boolean;
+	edited_from_id?: string | null;
 }
 
 export const POST_TITLE_MAX = 100;
 export const POST_DESCRIPTION_MAX = 200;
 export const POST_JSON_MAX_BYTES = 64 * 1024;
+/** 184.B: お気に入りは100件まで（ブラウザ分・サーバー分それぞれ）。 */
+export const FAVORITES_LIMIT = 100;
+/** 233.A/261.B: 自分の投稿の編集・削除は投稿日から30日後の日の終わり（日本時間）まで。 */
+export const EDIT_DELETE_DAYS = 30;
+/** 98.A: 管理者削除ログは90日で消す。 */
+export const DELETION_LOG_RETENTION_DAYS = 90;
+
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** 261.B: 投稿日（日本時間）から30日後の日の終わり（日本時間23:59:59.999）をUTC時刻で返す。 */
+export function editDeleteDeadline(createdAt: string | Date): Date {
+	const created = createdAt instanceof Date ? createdAt : new Date(createdAt);
+	// 日本時間での投稿日を求め、その30日後の終わりを期限にする。
+	const jst = new Date(created.getTime() + JST_OFFSET_MS);
+	const deadlineJstAsUtc = Date.UTC(
+		jst.getUTCFullYear(),
+		jst.getUTCMonth(),
+		jst.getUTCDate() + EDIT_DELETE_DAYS,
+		23, 59, 59, 999
+	);
+	return new Date(deadlineJstAsUtc - JST_OFFSET_MS);
+}
+
+export function isWithinEditDeleteDeadline(createdAt: string | Date, now: Date = new Date()): boolean {
+	const created = createdAt instanceof Date ? createdAt : new Date(createdAt);
+	if (Number.isNaN(created.getTime())) return false;
+	return now.getTime() <= editDeleteDeadline(created).getTime();
+}
+
+/** グループ識別子（設定フィンガープリント）はSHA-256の16進64文字。 */
+export const isFingerprint = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+
+/** 62.B+65.B+578.A: 人気順スコア = 編集由来を除く投稿回数 + いいね数。 */
+export const popularScore = (nonEditPostCount: number, likeCount: number) =>
+	Math.max(0, Number(nonEditPostCount) || 0) + Math.max(0, Number(likeCount) || 0);
 
 const nowIso = () => new Date().toISOString();
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v);
@@ -142,12 +180,17 @@ export function publicPreset(row: PresetPostRow) {
 		fingerprint: row.fingerprint,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
+		// 577.A: いいね数は一覧と詳細に出す。
+		likeCount: Number(row.like_count ?? 0),
+		isEditDerived: Boolean(row.is_edit_derived),
+		editedFromId: row.edited_from_id ?? null,
 		group: row.group_post_count != null ? {
 			postCount: Number(row.group_post_count),
 			firstAt: row.group_first_at ?? row.created_at,
 			latestAt: row.group_latest_at ?? row.created_at,
 			hasVerified: Boolean(row.group_has_verified),
-			representativeId: row.group_representative_id ?? row.id
+			representativeId: row.group_representative_id ?? row.id,
+			likeCount: Number(row.like_count ?? 0)
 		} : undefined
 	};
 }
@@ -172,12 +215,52 @@ CREATE TABLE IF NOT EXISTS preset_posts (
   fingerprint TEXT NOT NULL,
   author_type TEXT NOT NULL CHECK (author_type IN ('guest', 'openrouter')),
   author_hash TEXT,
+  is_edit_derived BOOLEAN NOT NULL DEFAULT FALSE,
+  edited_from_id UUID,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ
 );
+ALTER TABLE preset_posts ADD COLUMN IF NOT EXISTS is_edit_derived BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE preset_posts ADD COLUMN IF NOT EXISTS edited_from_id UUID;
 CREATE INDEX IF NOT EXISTS preset_posts_fingerprint_created_idx ON preset_posts (fingerprint, created_at DESC);
 CREATE INDEX IF NOT EXISTS preset_posts_created_idx ON preset_posts (created_at DESC);
 CREATE INDEX IF NOT EXISTS preset_posts_codec_idx ON preset_posts (video_codec);
+CREATE INDEX IF NOT EXISTS preset_posts_author_created_idx ON preset_posts (author_hash, created_at DESC);
+CREATE TABLE IF NOT EXISTS favorites (
+  id UUID PRIMARY KEY,
+  user_hash TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_hash, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS favorites_user_created_idx ON favorites (user_hash, created_at DESC);
+CREATE INDEX IF NOT EXISTS favorites_fingerprint_idx ON favorites (fingerprint);
+CREATE TABLE IF NOT EXISTS likes (
+  id UUID PRIMARY KEY,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('guest', 'openrouter')),
+  actor_hash TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (actor_type, actor_hash, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS likes_fingerprint_idx ON likes (fingerprint);
+CREATE INDEX IF NOT EXISTS likes_actor_idx ON likes (actor_type, actor_hash);
+CREATE TABLE IF NOT EXISTS preset_edit_redirects (
+  old_id UUID PRIMARY KEY,
+  new_id UUID NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS preset_edit_redirects_new_idx ON preset_edit_redirects (new_id);
+CREATE TABLE IF NOT EXISTS admin_deletion_logs (
+  id UUID PRIMARY KEY,
+  post_id UUID NOT NULL,
+  post_title TEXT NOT NULL,
+  admin_hash TEXT NOT NULL,
+  admin_name TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS admin_deletion_logs_created_idx ON admin_deletion_logs (created_at DESC);
 CREATE TABLE IF NOT EXISTS post_rate_limits (
   id BIGSERIAL PRIMARY KEY,
   key_hash TEXT NOT NULL,
@@ -192,4 +275,38 @@ export async function applyPresetSchema(sql: { query: (q: string) => Promise<unk
 	for (const statement of schemaSql.split(';').map((s) => s.trim()).filter(Boolean)) {
 		await sql.query(statement);
 	}
+}
+
+let schemaReady: Promise<void> | null = null;
+/** プロセス内で一度だけマイグレーションを実行する（877.A〜886.A: テーブルはマイグレーションで自動作成）。 */
+export function ensurePresetSchema(sql: { query: (q: string, params?: unknown[]) => Promise<unknown> }) {
+	if (!schemaReady) {
+		schemaReady = applyPresetSchema(sql).catch((e) => {
+			schemaReady = null;
+			throw e;
+		});
+	}
+	return schemaReady;
+}
+
+type Sql = { query: (q: string, params?: unknown[]) => Promise<unknown> };
+
+/**
+ * 181.A/187.A: グループ（同一設定の投稿）が消えたらサーバー分のお気に入りは消える。
+ * いいねも対象グループが無ければ残さない。ブラウザ分のお気に入りは対象外（残る）。
+ */
+export async function cleanupOrphanGroupData(sql: Sql) {
+	await sql.query(
+		`DELETE FROM favorites WHERE fingerprint NOT IN (SELECT fingerprint FROM preset_posts)`
+	);
+	await sql.query(
+		`DELETE FROM likes WHERE fingerprint NOT IN (SELECT fingerprint FROM preset_posts)`
+	);
+}
+
+/** 98.A: 削除ログは90日で消す。 */
+export async function cleanupOldDeletionLogs(sql: Sql) {
+	await sql.query(
+		`DELETE FROM admin_deletion_logs WHERE created_at < NOW() - INTERVAL '${DELETION_LOG_RETENTION_DAYS} days'`
+	);
 }

@@ -132,3 +132,67 @@ test('通しエンコード: 動画を選んでエンコードし結果が出る
 	await expect(page.getByRole('heading', { name: 'エンコード結果' })).toBeVisible({ timeout: 90_000 });
 	await expect(page.getByRole('link', { name: 'ダウンロードする' }).first()).toBeVisible();
 });
+
+test('未設定時 お気に入り・いいね・自分の投稿APIは503、管理者APIは404/403で安全に無効化される', async ({ request }) => {
+	const fav = await request.get('/api/presets/favorites');
+	expect(fav.status()).toBe(503);
+	expect((await fav.json()).error?.code).toBe('database_not_configured');
+	const favPost = await request.post('/api/presets/favorites', { data: { fingerprint: 'a'.repeat(64) } });
+	expect(favPost.status()).toBe(503);
+
+	const likes = await request.get('/api/presets/likes');
+	expect(likes.status()).toBe(503);
+	expect((await likes.json()).error?.code).toBe('database_not_configured');
+	const likePost = await request.post('/api/presets/likes', {
+		headers: { 'x-guest-id': 'e2e-guest-id-12345678' },
+		data: { fingerprint: 'a'.repeat(64) }
+	});
+	expect(likePost.status()).toBe(503);
+
+	const mine = await request.get('/api/presets/mine');
+	expect(mine.status()).toBe(503);
+	expect((await mine.json()).error?.code).toBe('database_not_configured');
+
+	const edit = await request.put('/api/presets/00000000-0000-4000-8000-000000000001', { data: { settings: {} } });
+	expect(edit.status()).toBe(503);
+	const delOwn = await request.delete('/api/presets/00000000-0000-4000-8000-000000000001');
+	expect(delOwn.status()).toBe(503);
+
+	// 431.A: 非管理者の /admin は404。管理者APIも存在を明かさない。
+	const adminPage = await request.get('/admin');
+	expect(adminPage.status()).toBe(404);
+	const adminList = await request.get('/api/admin/presets');
+	expect(adminList.status()).toBe(404);
+	const logs = await request.get('/api/admin/deletion-logs');
+	expect(logs.status()).toBe(404);
+});
+
+test('お気に入りページはゲストでもブラウザ分を表示・取り消しできる', async ({ page }) => {
+	await page.addInitScript(() => {
+		localStorage.setItem('bvth-favorites', JSON.stringify([{
+			fingerprint: 'a'.repeat(64),
+			representativeId: '00000000-0000-4000-8000-000000000001',
+			title: 'E2Eお気に入り',
+			videoCodec: 'avc',
+			audioCodec: 'aac',
+			container: 'mp4',
+			settings: { version: 1, name: '', videoCodec: 'avc', container: 'mp4', audioCodec: 'aac', bitrateMode: 'quantizer', quantizer: 28, bitrateKbps: 5000, audioBitrateKbps: 128, width: null, height: null, framerate: null },
+			addedAt: '2026-12-15T00:00:00.000Z'
+		}]));
+	});
+	await page.goto('/presets/favorites');
+	await expect(page.getByRole('heading', { name: 'お気に入り', exact: true })).toBeVisible();
+	await expect(page.getByText('E2Eお気に入り')).toBeVisible();
+	await expect(page.getByText('ブラウザ分（1件）')).toBeVisible();
+	// ゲストにサーバー分・ログイン案内は出さない（180/409.B）。
+	await expect(page.getByRole('heading', { name: /サーバー分/ })).toHaveCount(0);
+	await page.getByRole('button', { name: 'お気に入りから外す' }).click();
+	await expect(page.getByText('ブラウザ分のお気に入りから外しました。')).toBeVisible();
+	await expect(page.getByText('E2Eお気に入り')).toHaveCount(0);
+});
+
+test('自分の投稿ページはゲストにログインが必要と案内する', async ({ page }) => {
+	await page.goto('/presets/mine');
+	await expect(page.getByRole('heading', { name: '自分の投稿' })).toBeVisible();
+	await expect(page.getByText('自分の投稿の確認には OpenRouter でのログインが必要です。ゲストは自分の投稿を編集・削除できません。')).toBeVisible();
+});

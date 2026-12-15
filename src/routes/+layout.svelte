@@ -41,6 +41,7 @@
   <nav aria-label="共通メニュー" style="display:{menuOpen ? 'flex' : 'none'};gap:.8rem;align-items:center;flex-wrap:wrap">
     <a href="/" aria-current={page.url.pathname === '/' ? 'page' : undefined} style="font-weight:{page.url.pathname === '/' ? 800 : 400}">エンコード</a>
     <a href="/presets" aria-current={page.url.pathname.startsWith('/presets') ? 'page' : undefined} style="font-weight:{page.url.pathname.startsWith('/presets') ? 800 : 400}">プリセット一覧</a>
+    {#if auth.admin}<a href="/admin" aria-current={page.url.pathname === '/admin' ? 'page' : undefined} style="font-weight:{page.url.pathname === '/admin' ? 800 : 400}">管理者ページ</a>{/if}
     <button class="secondary" onclick={toggleTheme} aria-label="ダークモード切替"><span class="material-symbols-rounded">dark_mode</span></button>
     {#if auth.configured && auth.authenticated}
       <span class="hint" title="OpenRouter認証済み"><span class="material-symbols-rounded">verified</span> {auth.user?.name ?? 'OpenRouter認証済み'}</span>

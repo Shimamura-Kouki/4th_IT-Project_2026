@@ -1,27 +1,60 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
+import { randomUUID } from 'node:crypto';
 import { adminConfigured, getSession, isAdmin } from '$lib/server/auth';
-import { dbUnavailable, getSql, hasDatabase } from '$lib/server/db';
-import { applyPresetSchema } from '$lib/server/presets';
+import { UUID_RE, errorResponse, readJsonBody, requireDb } from '$lib/server/actor';
+import { cleanupOldDeletionLogs, cleanupOrphanGroupData, err } from '$lib/server/presets';
+import { hashUserId } from '$lib/server/rateLimit';
 
-let schemaReady: Promise<void> | null = null;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * 管理者削除: 61.A/73.A 単一ID照合、未設定時は無効化。95.B 個別投稿のみ、235.A 30日制限なし、
+ * 96.A 確認2回（画面側）+ 432.A 2回目はタイトル入力（サーバーでも照合）、
+ * 97.A 削除ログをDBに残す、98.A ログは90日で消す、434.A 取り消せない。
+ */
+export const DELETE: RequestHandler = async ({ cookies, params, request }) => {
+	try {
+		if (!adminConfigured()) {
+			return json({ error: { code: 'admin_disabled', message: '管理者削除は未設定です（ADMIN_OPENROUTER_USER_ID）。' } }, { status: 403 });
+		}
+		const session = getSession(cookies);
+		if (!session || !isAdmin(session)) {
+			return json({ error: { code: 'forbidden', message: '管理者のみ利用できます。' } }, { status: 403 });
+		}
+		const sql = await requireDb();
+		const id = params.id ?? '';
+		if (!UUID_RE.test(id)) throw err('invalid_id', 'IDが不正です。', 400);
 
-/** 61.A/73.A: 単一の管理者ID照合。未設定時は削除機能そのものを無効化する。 */
-export const DELETE: RequestHandler = async ({ cookies, params }) => {
-	if (!adminConfigured()) {
-		return json({ error: { code: 'admin_disabled', message: '管理者削除は未設定です（ADMIN_OPENROUTER_USER_ID）。' } }, { status: 403 });
+		const body = await readJsonBody(request).catch(() => ({}) as Record<string, unknown>);
+		const confirmTitle = typeof body.title === 'string' ? body.title : '';
+
+		const rows = (await sql.query('SELECT id, title FROM preset_posts WHERE id = $1::uuid LIMIT 1', [id])) as Array<{
+			id: string;
+			title: string;
+		}>;
+		if (!rows.length) throw err('not_found', '投稿が見つかりません。', 404);
+		if (confirmTitle !== rows[0].title) {
+			throw err('title_mismatch', '確認のため、投稿タイトルを正確に入力してください。', 400);
+		}
+
+		// 物理削除とログ記録を1文で行う。管理者IDの生値は保存せずハッシュ化する。
+		const deleted = (await sql.query(
+			`WITH del AS (
+				DELETE FROM preset_posts WHERE id = $1::uuid RETURNING id, title
+			),
+			log AS (
+				INSERT INTO admin_deletion_logs (id, post_id, post_title, admin_hash, admin_name)
+				SELECT $2::uuid, del.id, del.title, $3, $4 FROM del
+				RETURNING id
+			)
+			SELECT id, title FROM del`,
+			[id, randomUUID(), hashUserId(session.userId), session.name]
+		)) as Array<{ id: string; title: string }>;
+		if (!deleted.length) throw err('not_found', '投稿が見つかりません。', 404);
+
+		await sql.query('DELETE FROM preset_edit_redirects WHERE new_id = $1::uuid OR old_id = $1::uuid', [id]);
+		await cleanupOrphanGroupData(sql);
+		await cleanupOldDeletionLogs(sql);
+		return json({ ok: true, deletedTitle: deleted[0].title });
+	} catch (e) {
+		return errorResponse(e, '削除できませんでした。');
 	}
-	const session = getSession(cookies);
-	if (!session || !isAdmin(session)) {
-		return json({ error: { code: 'forbidden', message: '管理者のみ利用できます。' } }, { status: 403 });
-	}
-	if (!hasDatabase()) return json(dbUnavailable().body, { status: dbUnavailable().status });
-	const sql = getSql();
-	if (!sql) return json(dbUnavailable().body, { status: dbUnavailable().status });
-	if (!schemaReady) schemaReady = applyPresetSchema(sql);
-	await schemaReady;
-	const id = params.id ?? '';
-	if (!UUID.test(id)) return json({ error: { code: 'invalid_id', message: 'IDが不正です。' } }, { status: 400 });
-	const rows = (await sql.query('DELETE FROM preset_posts WHERE id = $1::uuid RETURNING id', [id])) as Array<{ id: string }> | null;
-	return rows?.length ? json({ ok: true }) : json({ error: { code: 'not_found', message: '投稿が見つかりません。' } }, { status: 404 });
 };

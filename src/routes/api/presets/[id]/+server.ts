@@ -1,37 +1,179 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
-import { dbUnavailable, getSql, hasDatabase } from '$lib/server/db';
-import { applyPresetSchema, publicPreset, type PresetPostRow } from '$lib/server/presets';
+import { randomUUID } from 'node:crypto';
+import { UUID_RE, errorResponse, readJsonBody, requireDb, requireSession, resolveActor } from '$lib/server/actor';
+import { getSession } from '$lib/server/auth';
+import {
+	cleanupOrphanGroupData,
+	err,
+	isWithinEditDeleteDeadline,
+	normalizeSettings,
+	normalizeTitleDescription,
+	presetFingerprint,
+	publicPreset,
+	type PresetPostRow
+} from '$lib/server/presets';
+import { hashUserId } from '$lib/server/rateLimit';
 
-let schemaReady: Promise<void> | null = null;
-async function ensureSchema(sql: NonNullable<ReturnType<typeof getSql>>) {
-	if (!schemaReady) schemaReady = applyPresetSchema(sql);
-	return schemaReady;
+const DETAIL_SELECT = `SELECT p.*,
+	(SELECT COUNT(*)::int FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_post_count,
+	(SELECT MIN(g.created_at) FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_first_at,
+	(SELECT MAX(g.created_at) FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_latest_at,
+	(SELECT BOOL_OR(g.author_type = 'openrouter') FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_has_verified,
+	(SELECT g.id FROM preset_posts g WHERE g.fingerprint = p.fingerprint ORDER BY g.created_at DESC LIMIT 1) AS group_representative_id,
+	(SELECT COUNT(*)::int FROM likes l WHERE l.fingerprint = p.fingerprint) AS like_count
+FROM preset_posts p WHERE p.id = $1::uuid LIMIT 1`;
+
+function requireId(id: string | undefined) {
+	if (!id || !UUID_RE.test(id)) throw err('invalid_id', 'IDの形式が不正です。', 400);
+	return id;
 }
 
-export const GET: RequestHandler = async ({ params }) => {
-	if (!hasDatabase()) return json(dbUnavailable().body, { status: dbUnavailable().status });
-	const sql = getSql();
-	if (!sql) return json(dbUnavailable().body, { status: dbUnavailable().status });
-	await ensureSchema(sql);
-
-	const id = params.id;
-	if (!id || !/^[0-9a-fA-F-]{36}$/.test(id)) {
-		return json({ error: { code: 'invalid_id', message: 'IDの形式が不正です。' } }, { status: 400 });
+export const GET: RequestHandler = async ({ params, cookies, request }) => {
+	try {
+		const sql = await requireDb();
+		const id = requireId(params.id);
+		const rows = (await sql.query(DETAIL_SELECT, [id])) as PresetPostRow[];
+		if (!rows.length) {
+			// 238.A/239.A/560.A: 編集で消えた元のURLは最新の編集後投稿へ飛ばす。
+			const redirects = (await sql.query(
+				`SELECT r.new_id FROM preset_edit_redirects r
+				 JOIN preset_posts p ON p.id = r.new_id
+				 WHERE r.old_id = $1::uuid LIMIT 1`,
+				[id]
+			)) as Array<{ new_id: string }>;
+			if (redirects.length) return json({ redirectTo: redirects[0].new_id });
+			// 558.A/559.A: 存在しない・削除済みの詳細は404。
+			throw err('not_found', 'プリセットが見つかりません。', 404);
+		}
+		const row = rows[0];
+		const session = getSession(cookies);
+		const isOwn = Boolean(session && row.author_type === 'openrouter' && row.author_hash === hashUserId(session.userId));
+		const actor = resolveActor(cookies, request);
+		let liked = false;
+		if (actor) {
+			const likeRows = (await sql.query(
+				'SELECT 1 AS ok FROM likes WHERE actor_type = $1 AND actor_hash = $2 AND fingerprint = $3 LIMIT 1',
+				[actor.type, actor.hash, row.fingerprint]
+			)) as Array<unknown>;
+			liked = likeRows.length > 0;
+		}
+		return json({
+			post: {
+				...publicPreset(row),
+				isOwn,
+				editable: isOwn && isWithinEditDeleteDeadline(row.created_at),
+				liked
+			}
+		});
+	} catch (e) {
+		return errorResponse(e, 'プリセットを取得できませんでした。');
 	}
+};
 
-	const rows = (await sql.query(
-		`SELECT p.*,
-			(SELECT COUNT(*)::int FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_post_count,
-			(SELECT MIN(g.created_at) FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_first_at,
-			(SELECT MAX(g.created_at) FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_latest_at,
-			(SELECT BOOL_OR(g.author_type='openrouter') FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_has_verified,
-			(SELECT g.id FROM preset_posts g WHERE g.fingerprint = p.fingerprint ORDER BY g.created_at DESC LIMIT 1) AS group_representative_id
-		FROM preset_posts p WHERE p.id = $1::uuid LIMIT 1`,
-		[id]
-	)) as PresetPostRow[];
-
-	if (!rows.length) {
-		return json({ error: { code: 'not_found', message: 'プリセットが見つかりません。' } }, { status: 404 });
+/** 本人確認と期限確認を毎回サーバー側で行う（#6）。ゲスト・他人・期限切れは拒否する。 */
+async function requireOwnEditablePost(sql: Awaited<ReturnType<typeof requireDb>>, cookies: Parameters<typeof requireSession>[0], id: string) {
+	const { hash } = requireSession(cookies);
+	const rows = (await sql.query('SELECT * FROM preset_posts WHERE id = $1::uuid LIMIT 1', [id])) as PresetPostRow[];
+	if (!rows.length) throw err('not_found', 'プリセットが見つかりません。', 404);
+	const row = rows[0];
+	if (row.author_type !== 'openrouter' || row.author_hash !== hash) {
+		throw err('forbidden', '自分の投稿だけ編集・削除できます。', 403);
 	}
-	return json({ post: publicPreset(rows[0]) });
+	if (!isWithinEditDeleteDeadline(row.created_at)) {
+		throw err('edit_deadline_expired', '編集・削除できる期間（投稿日から30日後の日の終わりまで）を過ぎています。', 403);
+	}
+	return { row, hash };
+}
+
+/**
+ * 編集: 236.B 元の投稿は消えて編集後だけ残る。65.B 編集派生は人気順カウントに含めず、
+ * 派生元IDを記録する。238.A/239.A 元のURLは最新の編集後へ飛ばす。
+ */
+export const PUT: RequestHandler = async ({ params, cookies, request }) => {
+	try {
+		const sql = await requireDb();
+		const id = requireId(params.id);
+		const { row, hash } = await requireOwnEditablePost(sql, cookies, id);
+		const body = await readJsonBody(request);
+		const settings = normalizeSettings(body.settings ?? body);
+		const { title, description } = normalizeTitleDescription(body, settings);
+		const fingerprint = presetFingerprint(settings);
+
+		// 419.A: 何も変えずに編集したら、変更がないと知らせて止める。
+		if (fingerprint === row.fingerprint && title === row.title && (description ?? null) === (row.description ?? null)) {
+			throw err('no_changes', '変更がありません。設定・タイトル・説明のいずれかを変更してください。', 400);
+		}
+
+		const newId = randomUUID();
+		// 挿入・旧投稿削除・転送先更新を1文で行い、途中状態を残さない。
+		const rows = (await sql.query(
+			`WITH ins AS (
+				INSERT INTO preset_posts (
+					id, title, description, version, video_codec, audio_codec, container, bitrate_mode,
+					quantizer, bitrate_kbps, audio_bitrate_kbps, width, height, framerate, settings_json,
+					fingerprint, author_type, author_hash, is_edit_derived, edited_from_id
+				) SELECT
+					$1::uuid, $2, $3, $4::int, $5, $6, $7, $8, $9::int, $10::int, $11::int, $12::int, $13::int, $14::double precision, $15::jsonb,
+					$16, 'openrouter', $17, TRUE, $18::uuid
+				WHERE EXISTS (SELECT 1 FROM preset_posts WHERE id = $18::uuid AND author_hash = $17)
+				RETURNING *
+			),
+			del AS (
+				DELETE FROM preset_posts WHERE id = $18::uuid AND EXISTS (SELECT 1 FROM ins) RETURNING id
+			),
+			upd AS (
+				UPDATE preset_edit_redirects SET new_id = $1::uuid, updated_at = NOW()
+				WHERE new_id = $18::uuid AND EXISTS (SELECT 1 FROM ins) RETURNING old_id
+			),
+			redir AS (
+				INSERT INTO preset_edit_redirects (old_id, new_id)
+				SELECT $18::uuid, $1::uuid WHERE EXISTS (SELECT 1 FROM ins)
+				ON CONFLICT (old_id) DO UPDATE SET new_id = EXCLUDED.new_id, updated_at = NOW()
+				RETURNING old_id
+			)
+			SELECT * FROM ins`,
+			[
+				newId,
+				title,
+				description,
+				settings.version,
+				settings.videoCodec,
+				settings.audioCodec,
+				settings.container,
+				settings.bitrateMode,
+				settings.bitrateMode === 'quantizer' ? settings.quantizer : null,
+				settings.bitrateMode === 'quantizer' ? null : settings.bitrateKbps,
+				settings.audioBitrateKbps,
+				settings.width,
+				settings.height,
+				settings.framerate,
+				JSON.stringify(settings),
+				fingerprint,
+				hash,
+				id
+			]
+		)) as PresetPostRow[];
+		if (!rows.length) throw err('not_found', 'プリセットが見つかりません。', 404);
+		await cleanupOrphanGroupData(sql);
+		return json({ post: publicPreset(rows[0]), previousId: id });
+	} catch (e) {
+		return errorResponse(e, '編集を保存できませんでした。');
+	}
+};
+
+/** 自分の投稿の削除: 85.A 物理削除、420.A 取り消せない、421.A ログは残さない。 */
+export const DELETE: RequestHandler = async ({ params, cookies }) => {
+	try {
+		const sql = await requireDb();
+		const id = requireId(params.id);
+		await requireOwnEditablePost(sql, cookies, id);
+		const rows = (await sql.query('DELETE FROM preset_posts WHERE id = $1::uuid RETURNING id', [id])) as Array<{ id: string }>;
+		if (!rows.length) throw err('not_found', 'プリセットが見つかりません。', 404);
+		// 編集転送先が消えた場合は転送も消し、元のURLは404にする（559.A）。
+		await sql.query('DELETE FROM preset_edit_redirects WHERE new_id = $1::uuid OR old_id = $1::uuid', [id]);
+		await cleanupOrphanGroupData(sql);
+		return json({ ok: true });
+	} catch (e) {
+		return errorResponse(e, '削除できませんでした。');
+	}
 };

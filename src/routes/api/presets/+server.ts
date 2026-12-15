@@ -58,33 +58,42 @@ export const GET: RequestHandler = async ({ url }) => {
 		return `$${params.length}`;
 	};
 	if (q) {
-		const like = `%${q}%`;
-		const qp = p(like);
-		where.push(`(p.title ILIKE ${qp} OR COALESCE(p.description,'') ILIKE ${qp} OR p.video_codec ILIKE ${qp})`);
+		// 711.A: 検索はグループ単位。グループ内のいずれかの投稿が当たればグループを出す。
+		const qp = p(`%${q}%`);
+		where.push(`EXISTS (SELECT 1 FROM preset_posts s WHERE s.fingerprint = rows.fingerprint
+			AND (s.title ILIKE ${qp} OR COALESCE(s.description,'') ILIKE ${qp} OR s.video_codec ILIKE ${qp}))`);
 	}
 	if (codecs.length) {
-		where.push(`p.video_codec = ANY(${p(codecs)}::text[])`);
+		where.push(`rows.video_codec = ANY(${p(codecs)}::text[])`);
 	}
 	const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
 	// 63.A: 一覧は同一設定グループ単位。64.A: 代表はグループ内最新投稿。
-	// 87.A/88.A: 人気順=投稿回数多い順、同数は最新投稿が新しい順。新着順は26.A/176.Aに注意だがまず最新投稿順で返す。
+	// 62.B+65.B+578.A: 人気順スコア = 編集由来を除く生の投稿回数 + いいね数。投稿件数は編集由来も数える。
+	// 87.A/88.A: 既定は人気順、同数は最新投稿が新しい順。176.A: 新着順はグループの最新投稿が新しい順。
 	const grouped = `
-		WITH grouped AS (
+		WITH like_counts AS (
+			SELECT fingerprint, COUNT(*)::int AS like_count FROM likes GROUP BY fingerprint
+		), grouped AS (
 			SELECT
 				p.fingerprint,
 				COUNT(*)::int AS post_count,
+				SUM(CASE WHEN p.is_edit_derived THEN 0 ELSE 1 END)::int AS popular_post_count,
+				COALESCE(MAX(lc.like_count), 0)::int AS like_count,
 				MIN(p.created_at) AS first_at,
 				MAX(p.created_at) AS latest_at,
 				BOOL_OR(p.author_type = 'openrouter') AS has_verified,
 				(ARRAY_AGG(p.id ORDER BY p.created_at DESC))[1] AS representative_id
 			FROM preset_posts p
-			${whereSql}
+			LEFT JOIN like_counts lc ON lc.fingerprint = p.fingerprint
 			GROUP BY p.fingerprint
 		), rows AS (
 			SELECT
 				g.fingerprint,
 				g.post_count,
+				g.popular_post_count,
+				g.like_count,
+				(g.popular_post_count + g.like_count) AS popular_score,
 				g.first_at,
 				g.latest_at,
 				g.has_verified,
@@ -118,23 +127,27 @@ export const GET: RequestHandler = async ({ url }) => {
 			const cCount = p(cursor.sortValue);
 			const cAt = p(cursor.created_at);
 			const cId = p(cursor.id);
-			cursorSql = `WHERE (post_count < ${cCount} OR (post_count = ${cCount} AND (latest_at < ${cAt}::timestamptz OR (latest_at = ${cAt}::timestamptz AND representative_id < ${cId}::uuid))))`;
+			cursorSql = `(popular_score < ${cCount} OR (popular_score = ${cCount} AND (latest_at < ${cAt}::timestamptz OR (latest_at = ${cAt}::timestamptz AND representative_id < ${cId}::uuid))))`;
 		} else {
 			const cAt = p(cursor.created_at);
 			const cId = p(cursor.id);
-			cursorSql = `WHERE (latest_at < ${cAt}::timestamptz OR (latest_at = ${cAt}::timestamptz AND representative_id < ${cId}::uuid))`;
+			cursorSql = `(latest_at < ${cAt}::timestamptz OR (latest_at = ${cAt}::timestamptz AND representative_id < ${cId}::uuid))`;
 		}
 	}
+	const filterSql = [whereSql.replace(/^WHERE /, ''), cursorSql].filter(Boolean).join(' AND ');
+	const finalWhereSql = filterSql ? `WHERE ${filterSql}` : '';
 
-	const orderSql = sort === 'popular' ? 'ORDER BY post_count DESC, latest_at DESC, representative_id DESC' : 'ORDER BY latest_at DESC, representative_id DESC';
+	const orderSql = sort === 'popular' ? 'ORDER BY popular_score DESC, latest_at DESC, representative_id DESC' : 'ORDER BY latest_at DESC, representative_id DESC';
 	const limitP = p(limit + 1);
-	const rows = (await sql.query(`${grouped} ${cursorSql} ${orderSql} LIMIT ${limitP}`)) as Array<any>;
+	const rows = (await sql.query(`${grouped} ${finalWhereSql} ${orderSql} LIMIT ${limitP}`, params)) as Array<any>;
 
 	const items = rows.slice(0, limit).map((r) => ({
 		id: r.representative_id,
 		title: r.title,
 		fingerprint: r.fingerprint,
 		postCount: Number(r.post_count),
+		likeCount: Number(r.like_count),
+		popularScore: Number(r.popular_score),
 		firstAt: r.first_at,
 		latestAt: r.latest_at,
 		hasVerified: Boolean(r.has_verified),
@@ -148,7 +161,7 @@ export const GET: RequestHandler = async ({ url }) => {
 
 	const last = rows.length > limit ? rows[limit - 1] : null;
 	const nextCursor = last
-		? encodeCursor({ sortValue: sort === 'popular' ? Number(last.post_count) : String(last.latest_at), created_at: String(last.latest_at), id: String(last.representative_id) })
+		? encodeCursor({ sortValue: sort === 'popular' ? Number(last.popular_score) : String(last.latest_at), created_at: String(last.latest_at), id: String(last.representative_id) })
 		: null;
 
 	return json({ items, nextCursor, sort, limit });

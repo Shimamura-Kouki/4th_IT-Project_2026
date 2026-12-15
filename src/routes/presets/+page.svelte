@@ -1,11 +1,40 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CODECS, type VideoCodecId } from '$lib/settings';
-  interface Group { id: string; title: string; fingerprint: string; postCount: number; latestAt: string|null; hasVerified: boolean; videoCodec: string; container: string; audioCodec: string; representativeId: string }
+  import { CODECS } from '$lib/settings';
+  import type { EncodeSettings } from '$lib/settings';
+  import PresetActions from '$lib/PresetActions.svelte';
+  import { getGuestId, loadBrowserFavorites } from '$lib/browserFavorites';
+  interface Group { id: string; title: string; fingerprint: string; postCount: number; likeCount: number; latestAt: string|null; hasVerified: boolean; videoCodec: string; container: string; audioCodec: string; representativeId: string; settings: EncodeSettings }
   let items = $state<Group[]>([]); let loading = $state(false); let error = $state(''); let notice = $state('');
   let q = $state(''); let sort = $state<'popular'|'new'>('popular'); let pageSize = $state(20);
   let codecs = $state<Record<string, boolean>>({}); let cursor = $state<string|null>(null); let hasMore = $state(false); let searched = $state(false);
-  onMount(() => { try { const p = Number(localStorage.getItem('bvth-page-size')); if ([20,50,100].includes(p)) pageSize = p; const u = new URLSearchParams(location.search); if (u.get('q')) q = u.get('q')!; } catch {} void load(true); });
+  let authenticated = $state(false);
+  let browserFavs = $state<Set<string>>(new Set());
+  let serverFavs = $state<Set<string>>(new Set());
+  let likedSet = $state<Set<string>>(new Set());
+  onMount(() => {
+    try { const p = Number(localStorage.getItem('bvth-page-size')); if ([20,50,100].includes(p)) pageSize = p; const u = new URLSearchParams(location.search); if (u.get('q')) q = u.get('q')!; } catch {}
+    browserFavs = new Set(loadBrowserFavorites().items.map((f) => f.fingerprint));
+    void loadMarks();
+    void load(true);
+  });
+  // 795.A/796.A: いいね済み・お気に入り済みの表示用に自分の分を取得する。
+  async function loadMarks() {
+    try {
+      const s = await fetch('/api/auth/openrouter/session');
+      if (s.ok) authenticated = Boolean((await s.json()).authenticated);
+    } catch {}
+    try {
+      const r = await fetch('/api/presets/likes', { headers: { 'x-guest-id': getGuestId() } });
+      if (r.ok) likedSet = new Set(((await r.json()).items ?? []).map((i: { fingerprint: string }) => i.fingerprint));
+    } catch {}
+    if (authenticated) {
+      try {
+        const r = await fetch('/api/presets/favorites?limit=100');
+        if (r.ok) serverFavs = new Set(((await r.json()).items ?? []).map((i: { fingerprint: string }) => i.fingerprint));
+      } catch {}
+    }
+  }
   async function load(reset = false) {
     loading = true; error = '';
     try {
@@ -26,6 +55,10 @@
 </script>
 <svelte:head><title>プリセット一覧 | Browser Video Transcoding Hub</title></svelte:head>
 <h1>公開プリセット</h1>
+<p style="display:flex;gap:1rem;flex-wrap:wrap">
+  <a href="/presets/favorites"><span class="material-symbols-rounded">favorite</span> お気に入り</a>
+  <a href="/presets/mine"><span class="material-symbols-rounded">person</span> 自分の投稿</a>
+</p>
 <form onsubmit={(e) => { e.preventDefault(); void load(true); }} style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:end">
   <label style="flex:1;min-width:200px">検索 <input bind:value={q} placeholder="タイトル・説明・コーデックなど" style="width:100%" /></label>
   <label>並び順 <select bind:value={sort}><option value="popular">人気順</option><option value="new">新着順</option></select></label>
@@ -39,13 +72,30 @@
 {#if loading}<p role="status">読み込み中です…</p>{/if}
 {#if error}<div class="panel"><p class="err" role="alert">{error}</p><p class="hint">共有機能だけ利用できません。ブラウザ内エンコードはそのまま使えます。</p><button onclick={() => void load()}>再試行する</button></div>{/if}
 {#if searched && !loading && !error && items.length === 0}<p>0件</p>{/if}
+{#if notice}<p role="status">{notice}</p>{/if}
 <ul style="list-style:none;padding:0">
-  {#each items as g (g.id)}
+  {#each items as g (g.fingerprint)}
     <li class="panel"><a href={`/presets/${g.representativeId}`} style="font-weight:700">{g.title}</a>
-      <span class="hint"> {g.videoCodec} / {g.container} / {g.audioCodec} ・ 投稿{g.postCount}件 {#if g.hasVerified}・認証済み投稿あり{/if}</span>
-      <p><a class="btn" href={`/?preset=${g.representativeId}`}><span class="material-symbols-rounded">movie</span> この設定でエンコード</a></p></li>
+      <span class="hint"> {g.videoCodec} / {g.container} / {g.audioCodec} ・ 投稿{g.postCount}件 ・ いいね{g.likeCount ?? 0}件 {#if g.hasVerified}・認証済み投稿あり{/if}</span>
+      <p style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
+        <a class="btn" href={`/?preset=${g.representativeId}`}><span class="material-symbols-rounded">movie</span> この設定でエンコード</a>
+        <PresetActions
+          fingerprint={g.fingerprint}
+          representativeId={g.representativeId}
+          title={g.title}
+          videoCodec={g.videoCodec}
+          audioCodec={g.audioCodec}
+          container={g.container}
+          settings={g.settings}
+          likeCount={g.likeCount ?? 0}
+          liked={likedSet.has(g.fingerprint)}
+          browserFavorited={browserFavs.has(g.fingerprint)}
+          serverFavorited={serverFavs.has(g.fingerprint)}
+          {authenticated}
+          onNotice={(m) => (notice = m)}
+        />
+      </p></li>
   {/each}
 </ul>
 {#if hasMore && !error}<p><button disabled={loading} onclick={() => void load()}>もっと見る</button></p>{/if}
-{#if notice}<p role="status">{notice}</p>{/if}
 <p class="hint">共有データベース未設定時はこの一覧を利用できません（ブラウザ内エンコードは利用できます）。</p>
