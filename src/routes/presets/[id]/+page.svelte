@@ -2,7 +2,11 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { CODECS, type EncodeSettings } from '$lib/settings';
+  import { CODECS, parseSettingsJson, type EncodeSettings } from '$lib/settings';
+  import { compatibilityPrompt, parseProposals, settingsDiff, type Proposal } from '$lib/ai';
+  import { aiState, aiUnavailableReason, currentModelId, initAiState, runAi, translationEnabled } from '$lib/aiStore.svelte';
+  import AiStatus from '$lib/AiStatus.svelte';
+  import AiExplain from '$lib/AiExplain.svelte';
   import PresetActions from '$lib/PresetActions.svelte';
   import { getGuestId, loadBrowserFavorites } from '$lib/browserFavorites';
   import { formatJst } from '$lib/format';
@@ -20,8 +24,16 @@
   let editSettings = $state<EncodeSettings | null>(null);
   let editError = $state('');
   let saving = $state(false);
+  // 互換変換（16.B/27.C/38.B/46.B/57.C/66.A）: 生成はAI必須、確認後のみ適用。
+  let supportNote = $state('');
+  let supported = $state<boolean | null>(null);
+  let compatProposals = $state<Proposal[]>([]);
+  let compatError = $state('');
+  let compatInvalidRaw = $state('');
+  let compatRunning = $state(false);
 
   onMount(async () => {
+    void initAiState();
     try {
       const s = await fetch('/api/auth/openrouter/session');
       if (s.ok) authenticated = Boolean((await s.json()).authenticated);
@@ -42,6 +54,7 @@
       }
       const post = b.post ?? b;
       data = post;
+      void checkSupport(post.settings as EncodeSettings);
       browserFavorited = loadBrowserFavorites().items.some((f) => f.fingerprint === post.fingerprint);
       if (authenticated) {
         try {
@@ -112,12 +125,76 @@
     try { await navigator.clipboard.writeText(location.href); notice = '共有URLをコピーしました。'; }
     catch { notice = '共有URLをコピーできませんでした。アドレスバーのURLをコピーしてください。'; }
   }
+  async function checkSupport(settings: EncodeSettings) {
+    try {
+      const { canEncodeVideo, canEncodeAudio, Quality } = await import('mediabunny');
+      const w = settings.width ?? 1920; const h = settings.height ?? 1080; const fps = settings.framerate ?? 30;
+      const quality = settings.bitrateMode === 'quantizer'
+        ? new Quality({ quantizer: settings.quantizer })
+        : new Quality({ bitrate: settings.bitrateKbps * 1000 });
+      const videoOk = await canEncodeVideo(settings.videoCodec as never, {
+        width: w, height: h, frameRate: fps, quality, latencyMode: 'quality', hardwareAcceleration: 'prefer-hardware'
+      }).catch(() => false);
+      const audioOk = await canEncodeAudio(settings.audioCodec as never, {
+        numberOfChannels: 2, sampleRate: 48000, quality: new Quality({ bitrate: settings.audioBitrateKbps * 1000 })
+      }).catch(() => false);
+      supported = Boolean(videoOk && audioOk);
+      supportNote = `映像 ${CODECS[settings.videoCodec].label} ${settings.bitrateMode}: ${videoOk ? '対応' : '非対応'} / 音声 ${settings.audioCodec.toUpperCase()}: ${audioOk ? '対応' : '非対応'}（${w}×${h} ${fps}fpsで確認）`;
+    } catch {
+      supported = null;
+      supportNote = 'このブラウザの対応状況を判定できませんでした。';
+    }
+  }
+  async function requestCompat(fixRaw = '') {
+    if (!data) return;
+    compatRunning = true; compatError = '';
+    try {
+      const original = parseSettingsJson(JSON.stringify(data.settings)).settings;
+      const translate = translationEnabled(currentModelId());
+      const messages = fixRaw
+        ? [
+            { role: 'system' as const, content: '前回の回答は不正でした。互換変換候補をちょうど3件、指定形式のJSONのみで返し直してください。' },
+            { role: 'user' as const, content: `不正だった回答:\n${fixRaw}\n変換元: ${JSON.stringify(original)}\n対応状況: ${supportNote}` }
+          ]
+        : compatibilityPrompt(original, supportNote, translate);
+      const r = await runAi({ title: '互換変換候補の送信確認', messages, structured: true });
+      try {
+        const parsed = parseProposals(r.text);
+        // 候補もブラウザ対応を検証してから出す（#9）。
+        const checked: Proposal[] = [];
+        for (const p of parsed) {
+          const before = supported; const noteBefore = supportNote;
+          await checkSupport(p.settings);
+          if (supported) checked.push(p);
+          else p.notices = [...p.notices, 'この候補もこのブラウザでは非対応のため除外しました。'];
+          supported = before; supportNote = noteBefore;
+        }
+        compatProposals = checked;
+        compatInvalidRaw = '';
+        if (!checked.length) compatError = 'AIの候補がすべてこのブラウザでは非対応でした。再試行するか、手動で設定を変更してください。';
+      } catch (e) {
+        compatInvalidRaw = r.text;
+        compatError = `${(e as Error).message} [${(e as { code?: string }).code ?? 'ai_invalid'}]`;
+      }
+    } catch (e) {
+      compatError = `${(e as Error).message} [${(e as { code?: string }).code ?? 'ai_failed'}]`;
+    } finally { compatRunning = false; }
+  }
+  function applyCompat(p: Proposal) {
+    if (!data) return;
+    const original = parseSettingsJson(JSON.stringify(data.settings)).settings;
+    const diff = settingsDiff(original, p.settings);
+    if (!confirm(`この互換変換候補をエンコード画面に読み込みますか？\n${diff.length ? diff.join('\n') : '変更はありません'}\n理由: ${p.reason}`)) return;
+    try { sessionStorage.setItem('bvth-pending-settings', JSON.stringify(p.settings)); } catch {}
+    void goto('/');
+  }
 </script>
 <svelte:head><title>プリセット詳細 | Browser Video Transcoding Hub</title></svelte:head>
 <p><a href="/presets">← 一覧へ戻る</a></p>
 <h1>プリセット詳細</h1>
 {#if notice}<p role="status">{notice}</p>{/if}
 {#if error}<p class="err" role="alert">{error}</p><p class="hint">共有機能だけ利用できません。ブラウザ内エンコードはそのまま使えます。</p>
+  <AiExplain kind="プリセット詳細のエラー" message={error} context="共有プリセット詳細の取得で発生しました" />
 {:else if data}
   <div class="panel">
     <h2>{data.title}</h2>
@@ -162,6 +239,38 @@
     {:else if data.isOwn}
       <p class="hint">この投稿は編集・削除できる期間を過ぎています。</p>
     {/if}
+
+    <section class="panel" aria-labelledby="compat-h">
+      <h2 id="compat-h"><span class="material-symbols-rounded">smart_toy</span> このブラウザでの対応と互換変換</h2>
+      {#if supported === null}<p class="hint">{supportNote || '対応状況を確認中です…'}</p>
+      {:else if supported}<p class="ok" role="status">この設定はこのブラウザで対応しています。{supportNote}</p>
+      {:else}<p class="warn" role="status">この設定はこのブラウザでは非対応です。{supportNote}</p>{/if}
+      {#if supported === false}
+        <AiStatus compact />
+        {#if aiUnavailableReason()}
+          <p class="warn" role="status">AIが使えないため互換変換候補を生成できません。{aiUnavailableReason()} 手動で設定を変更してエンコードすることはできます。</p>
+        {/if}
+        <p><button type="button" disabled={compatRunning || aiState.busy} onclick={() => void requestCompat()}>
+          {compatRunning ? 'AIが応答中です…' : 'AIで互換変換候補を生成する'}</button></p>
+        <p class="hint">画質維持を優先し、必要ならコーデックも変更します。候補は複数出して比較でき、確認後のみ適用します。クラウドAIは毎回、ローカルAIは初回のみ送信確認します。</p>
+        {#if compatError}
+          <p class="err" role="alert">{compatError}</p>
+          <p style="display:flex;gap:.6rem;flex-wrap:wrap">
+            <button class="secondary" type="button" disabled={compatRunning} onclick={() => void requestCompat()}>再試行する</button>
+            {#if compatInvalidRaw}<button class="secondary" type="button" disabled={compatRunning} onclick={() => void requestCompat(compatInvalidRaw)}>AIに修正を依頼する（送信前に確認します）</button>{/if}
+          </p>
+        {/if}
+        {#each compatProposals as p, i}
+          <div class="panel" style="margin:.6rem 0">
+            <h3>変換候補{i + 1}</h3>
+            <p>{p.reason}</p>
+            {#each settingsDiff(parseSettingsJson(JSON.stringify(data.settings)).settings, p.settings) as d}<p class="hint" style="margin:.1rem 0">{d}</p>{/each}
+            {#each p.notices as n}<p class="warn">{n}</p>{/each}
+            <p><button type="button" onclick={() => applyCompat(p)}>確認してこの候補でエンコードする</button></p>
+          </div>
+        {/each}
+      {/if}
+    </section>
     <details><summary>設定JSON</summary><pre>{JSON.stringify(data.settings, null, 2)}</pre></details>
   </div>
 

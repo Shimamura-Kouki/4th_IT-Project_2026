@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ALL_FORMATS, BlobSource, Input } from 'mediabunny';
+  import { diagnosisPrompt, parseProposals, proposalPrompt, settingsDiff, type Proposal } from '$lib/ai';
+  import { aiState, currentModelId, initAiState, runAi, translationEnabled } from '$lib/aiStore.svelte';
+  import AiStatus from '$lib/AiStatus.svelte';
+  import AiExplain from '$lib/AiExplain.svelte';
   import { AUDIO_BITRATE_CANDIDATES, CODECS, FRAMERATE_CANDIDATES, autoTitle, bitrateRange, clampKbps, clampQuantizer, defaultAudioForContainer, defaultBitrateKbps, evenRound, makeDefaultSettings, parseSettingsJson, sanitizeFilename, type ContainerId, type EncodeSettings } from '$lib/settings';
 
   interface Meta { width: number; height: number; duration: number; fps: number }
@@ -31,6 +35,19 @@
   let authenticated = $state(false);
   let features = $state<{ turnstile: boolean; turnstileSiteKey: string | null }>({ turnstile: false, turnstileSiteKey: null });
   let remainingPosts = $state<number | null>(null);
+  // AI提案・診断（109.B/110.A/108.B/135.A）。履歴は残さない（447.A/543.A）。
+  let aiPurpose = $state('画質と容量のバランス');
+  let proposals = $state<Proposal[]>([]);
+  let aiError = $state('');
+  let aiInvalidRaw = $state('');
+  let aiRunning = $state(false);
+  let previousSettings = $state<EncodeSettings | null>(null);
+  let diagnosis = $state('');
+  let diagnosisOriginal = $state('');
+  let diagnosisTranslated = $state(false);
+  let lastFailure = $state<{ message: string; code: string } | null>(null);
+  let askAiDismissed = $state(false);
+  let shareError = $state('');
 
   const info = $derived(CODECS[settings.videoCodec]);
   const firstMeta = $derived(queue.find(q => q.meta)?.meta);
@@ -62,6 +79,16 @@
     return worker;
   }
   onMount(() => {
+    void initAiState();
+    try {
+      const pending = sessionStorage.getItem('bvth-pending-settings');
+      if (pending) {
+        sessionStorage.removeItem('bvth-pending-settings');
+        const parsed = parseSettingsJson(pending);
+        settings = parsed.settings; keepRes = !parsed.settings.width; bitrateTouched = true;
+        notices = [...notices, '互換変換候補の設定を読み込みました。内容を確認してからエンコードしてください。'];
+      }
+    } catch { /* 壊れた受け渡しは無視 */ }
     try {
       const last = localStorage.getItem('bvth-last-settings');
       if (last) { const parsed = parseSettingsJson(last); settings = parsed.settings; keepRes = !parsed.settings.width; bitrateTouched = true; }
@@ -162,6 +189,9 @@
     const targets = queue.filter(q => !q.error);
     if (!targets.length || encoding) return;
     encoding = true; cancelRequested = false; errorMsg = ''; results = [];
+    lastFailure = null; askAiDismissed = false; diagnosis = '';
+    // 54.C: エンコード開始時にWebLLMをアンロードしてGPUメモリを解放する。
+    try { const { unloadLocalAi } = await import('$lib/localAi'); await unloadLocalAi(); } catch {}
     startedAt = Date.now(); timer = setInterval(() => (elapsed = Math.floor((Date.now() - startedAt) / 1000)), 500);
     try {
       for (let i = 0; i < targets.length; i++) {
@@ -176,7 +206,10 @@
           const a = document.createElement('a'); a.href = r.url; a.download = r.name; document.body.appendChild(a); a.click(); a.remove();
         } catch (e) {
           if (cancelRequested) break;
-          notices = [...notices, `${item.file.name} は失敗したため飛ばしました: ${(e as Error).message} (${(e as { code?: string }).code ?? 'encode_failed'})`];
+          const code = (e as { code?: string }).code ?? 'encode_failed';
+          lastFailure = { message: (e as Error).message, code };
+          askAiDismissed = false;
+          notices = [...notices, `エンコードに失敗したため飛ばしました: ${(e as Error).message} (${code})`];
         }
         progress = 0;
       }
@@ -233,6 +266,7 @@
       if (typeof body?.remaining === 'number') remainingPosts = body.remaining;
       notices = [...notices, `共有プリセット「${body?.post?.title ?? ''}」を公開しました（${body?.authorType === 'openrouter' ? 'OpenRouter認証済み' : 'ゲスト'}）。一覧から確認できます。`];
     } catch (e) {
+      shareError = (e as Error).message;
       errorMsg = `プリセット投稿に失敗しました: ${(e as Error).message}`;
     } finally { sharing = false; }
   }
@@ -249,6 +283,74 @@
     } catch (e) {
       errorMsg = `共有プリセットの読み込みに失敗しました: ${(e as Error).message}`;
     }
+  }
+  async function requestProposals(fixRaw = '') {
+    aiRunning = true; aiError = '';
+    try {
+      const translate = translationEnabled(currentModelId());
+      const meta = firstMeta ? { width: firstMeta.width, height: firstMeta.height, fps: firstMeta.fps, durationSec: firstMeta.duration } : null;
+      const messages = fixRaw
+        ? [
+            { role: 'system' as const, content: '前回の回答は不正でした。ちょうど3件の提案を、指定形式のJSONのみで返し直してください。理由は' + (translate ? '英語' : '日本語') + 'で書いてください。' },
+            { role: 'user' as const, content: `不正だった回答:\n${fixRaw}\n現在の設定: ${JSON.stringify(settings)}\n目的: ${aiPurpose}` }
+          ]
+        : proposalPrompt(settings, meta, aiPurpose, translate);
+      const r = await runAi({ title: fixRaw ? 'AI修正依頼の送信確認' : 'AI設定提案の送信確認', messages, structured: true });
+      try {
+        proposals = parseProposals(r.text);
+        aiInvalidRaw = '';
+        if (translate) {
+          // 660.A: 提案の理由は日本語で出す（翻訳失敗時は原文のまま 664.A）。
+          try {
+            const ja = await runAi({
+              title: '提案理由の翻訳確認', skipConfirm: true,
+              messages: [
+                { role: 'system', content: 'Translate each numbered line into Japanese. Keep the numbering. Output only the translations.' },
+                { role: 'user', content: proposals.map((p, i) => `${i + 1}. ${p.reason}`).join('\n') }
+              ]
+            });
+            const lines = ja.text.split('\n').map((l) => l.replace(/^\d+[.、]\s*/, '').trim()).filter(Boolean);
+            if (lines.length === proposals.length) proposals = proposals.map((p, i) => ({ ...p, reason: lines[i] }));
+          } catch { /* 原文のまま */ }
+        }
+      } catch (e) {
+        // 33.B/40.C: 不正箇所を提示し、追加確認を得てから修正依頼できる（回数上限なし）。
+        aiInvalidRaw = r.text;
+        aiError = `${(e as Error).message} [${(e as { code?: string }).code ?? 'ai_invalid'}]`;
+      }
+    } catch (e) {
+      aiError = `${(e as Error).message} [${(e as { code?: string }).code ?? 'ai_failed'}]`;
+    } finally { aiRunning = false; }
+  }
+  function applyProposal(p: Proposal) {
+    const diff = settingsDiff(settings, p.settings);
+    // 446.A: 提案を選んだら確認を出してから設定に反映する。自動エンコードはしない。
+    if (!confirm(`この提案を現在の設定に反映しますか？\n${diff.length ? diff.join('\n') : '現在の設定と同じです'}\n理由: ${p.reason}`)) return;
+    previousSettings = { ...settings };
+    settings = { ...p.settings };
+    keepRes = !settings.width; bitrateTouched = true;
+    notices = [...notices, 'AI提案を設定に反映しました。内容を確認してからエンコードしてください。'];
+  }
+  function undoProposal() {
+    if (!previousSettings) return;
+    settings = previousSettings; previousSettings = null;
+    keepRes = !settings.width;
+    notices = [...notices, 'AI提案を適用する前の設定に戻しました。'];
+  }
+  async function requestDiagnosis() {
+    if (!lastFailure) return;
+    aiRunning = true; aiError = '';
+    try {
+      const r = await runAi({
+        title: 'AI診断の送信確認',
+        messages: diagnosisPrompt('エンコード失敗', lastFailure.message, lastFailure.code,
+          `設定: ${JSON.stringify(settings)} / 元動画: ${firstMeta ? `${firstMeta.width}×${firstMeta.height} ${firstMeta.fps}fps` : '不明'}（ファイル名は含みません）`,
+          translationEnabled(currentModelId()))
+      });
+      diagnosis = r.text; diagnosisOriginal = r.originalText ?? ''; diagnosisTranslated = r.translated;
+    } catch (e) {
+      aiError = `${(e as Error).message} [${(e as { code?: string }).code ?? 'ai_failed'}]`;
+    } finally { aiRunning = false; }
   }
 </script>
 
@@ -365,8 +467,69 @@
   <p><button class="secondary" disabled={encoding} onclick={resetSettings}><span class="material-symbols-rounded">restart_alt</span> 既定値に戻す</button></p>
 </section>
 
+
+<section aria-labelledby="ai-h" class="panel">
+  <h2 id="ai-h"><span class="material-symbols-rounded">smart_toy</span> AI設定提案・診断</h2>
+  <AiStatus compact />
+  <label>目的
+    <select bind:value={aiPurpose} disabled={encoding}>
+      <option>画質と容量のバランス</option>
+      <option>容量をできるだけ小さく</option>
+      <option>画質をできるだけ高く</option>
+      <option>再生互換性を最優先</option>
+      <option>エンコード速度を優先</option>
+    </select>
+  </label>
+  <p style="display:flex;gap:.6rem;flex-wrap:wrap">
+    <button type="button" disabled={aiRunning || aiState.busy || encoding} onclick={() => void requestProposals()}>
+      <span class="material-symbols-rounded">auto_awesome</span> {aiRunning ? 'AIが応答中です…' : 'AIに設定を提案してもらう'}
+    </button>
+    {#if previousSettings}<button class="secondary" type="button" onclick={undoProposal}>提案適用前の設定に戻す</button>{/if}
+  </p>
+  <p class="hint">ボタンで求めたときだけ提案します。理由付きで3件出し、確認してから反映します。元動画の情報（解像度・fps・長さ）は送る前に確認します。ファイル名と動画本体は送りません。</p>
+  {#if aiError}
+    <p class="err" role="alert">{aiError}</p>
+    <p style="display:flex;gap:.6rem;flex-wrap:wrap">
+      <button class="secondary" type="button" disabled={aiRunning} onclick={() => void requestProposals()}>再試行する</button>
+      {#if aiInvalidRaw}<button class="secondary" type="button" disabled={aiRunning} onclick={() => void requestProposals(aiInvalidRaw)}>AIに修正を依頼する（送信前に確認します）</button>{/if}
+    </p>
+    {#if aiInvalidRaw}<details><summary>不正だったAIの回答</summary><pre style="white-space:pre-wrap">{aiInvalidRaw}</pre></details>{/if}
+  {/if}
+  {#each proposals as p, i}
+    <div class="panel" style="margin:.6rem 0">
+      <h3>提案{i + 1}: {autoTitle(p.settings, { width: effW, height: effH, fps: effFps })}</h3>
+      <p>{p.reason}</p>
+      {#each settingsDiff(settings, p.settings) as d}<p class="hint" style="margin:.1rem 0">{d}</p>{/each}
+      {#each p.notices as n}<p class="warn">{n}</p>{/each}
+      <p><button type="button" disabled={encoding} onclick={() => applyProposal(p)}>この提案を確認して反映する</button></p>
+    </div>
+  {/each}
+  {#if lastFailure && !askAiDismissed}
+    <div class="panel" role="alert">
+      <p>エンコードに失敗しました: {lastFailure.message} [{lastFailure.code}]</p>
+      <p><strong>AIに尋ねますか？</strong></p>
+      <p style="display:flex;gap:.6rem;flex-wrap:wrap">
+        <button type="button" disabled={aiRunning} onclick={() => void requestDiagnosis()}>はい、AIに診断してもらう</button>
+        <button class="secondary" type="button" onclick={() => (askAiDismissed = true)}>いいえ</button>
+      </p>
+    </div>
+  {:else if lastFailure}
+    <p><button class="secondary" type="button" disabled={aiRunning} onclick={() => void requestDiagnosis()}>
+      <span class="material-symbols-rounded">smart_toy</span> AI診断を出す</button></p>
+  {/if}
+  {#if diagnosis}
+    <div class="panel" aria-label="AI診断結果">
+      <h3>AI診断結果</h3>
+      {#if diagnosisTranslated}<p class="hint">翻訳して表示しています。</p>{/if}
+      <p style="white-space:pre-wrap">{diagnosis}</p>
+      {#if diagnosisOriginal}<details><summary>翻訳前の原文</summary><p style="white-space:pre-wrap">{diagnosisOriginal}</p></details>{/if}
+    </div>
+  {/if}
+</section>
+
 {#each notices as n}<p class="warn" role="status"><span class="material-symbols-rounded">info</span> {n}</p>{/each}
-{#if errorMsg}<p class="err" role="alert">{errorMsg}</p>{/if}
+{#if errorMsg}<p class="err" role="alert">{errorMsg}</p>
+  <AiExplain kind={shareError ? '投稿のエラー' : 'エンコード画面のエラー'} message={errorMsg} context="エンコード画面で発生しました（ファイル名は含みません）" />{/if}
 
 <div style="margin:1.2rem 0">
   {#if encoding}
