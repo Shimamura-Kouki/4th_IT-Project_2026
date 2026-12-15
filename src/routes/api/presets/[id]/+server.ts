@@ -13,6 +13,7 @@ import {
 	type PresetPostRow
 } from '$lib/server/presets';
 import { hashUserId } from '$lib/server/rateLimit';
+import { ensureMigratedPost } from '$lib/server/migration';
 
 const DETAIL_SELECT = `SELECT p.*,
 	(SELECT COUNT(*)::int FROM preset_posts g WHERE g.fingerprint = p.fingerprint) AS group_post_count,
@@ -45,7 +46,10 @@ export const GET: RequestHandler = async ({ params, cookies, request }) => {
 			// 558.A/559.A: 存在しない・削除済みの詳細は404。
 			throw err('not_found', 'プリセットが見つかりません。', 404);
 		}
-		const row = rows[0];
+		// 74.A: 取得時の遅延移行。移行に失敗したら隔離し、通常の投稿としては返さない。
+		const migrated = await ensureMigratedPost(sql, rows[0]);
+		if (!migrated) throw err('quarantined', 'この投稿は旧形式から移行できなかったため隔離されています。', 404);
+		const row = { ...rows[0], ...migrated };
 		const session = getSession(cookies);
 		const isOwn = Boolean(session && row.author_type === 'openrouter' && row.author_hash === hashUserId(session.userId));
 		const actor = resolveActor(cookies, request);

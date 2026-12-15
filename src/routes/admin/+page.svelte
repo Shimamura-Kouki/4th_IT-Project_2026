@@ -34,6 +34,20 @@
   let confirmTitle = $state('');
   let deleting = $state(false);
 
+  interface QuarantineItem {
+    id: string;
+    originalId: string;
+    title: string;
+    reason: string;
+    settings: unknown;
+    authorType: string | null;
+    originalCreatedAt: string | null;
+    quarantinedAt: string;
+  }
+  let quarantine = $state<QuarantineItem[]>([]);
+  let quarantineError = $state('');
+  let quarantineBusy = $state(false);
+
   let logs = $state<DeletionLog[]>([]);
   let logQ = $state('');
   let logError = $state('');
@@ -44,7 +58,7 @@
       const p = Number(localStorage.getItem('bvth-page-size'));
       if ([20, 50, 100].includes(p)) pageSize = p;
     } catch {}
-    await Promise.all([load(true), loadLogs()]);
+    await Promise.all([load(true), loadLogs(), loadQuarantine()]);
   });
 
   async function load(reset = false) {
@@ -80,6 +94,52 @@
       logError = (e as Error).message;
     } finally {
       loadingLogs = false;
+    }
+  }
+
+  async function loadQuarantine() {
+    quarantineError = '';
+    try {
+      const r = await fetch('/api/admin/quarantine');
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(`${b?.error?.message ?? '隔離した投稿を取得できませんでした。'} [${b?.error?.code ?? r.status}]`);
+      quarantine = b.items ?? [];
+    } catch (e) {
+      quarantineError = (e as Error).message;
+    }
+  }
+
+  async function restoreQuarantine(item: QuarantineItem) {
+    // 831.A: 隔離した投稿は通常の投稿へ戻せる
+    if (quarantineBusy || !confirm(`「${item.title}」を通常の投稿へ戻しますか？戻すときに旧形式からの移行を試みます。`)) return;
+    quarantineBusy = true;
+    try {
+      const r = await fetch(`/api/admin/quarantine/${encodeURIComponent(item.id)}`, { method: 'POST' });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(`${b?.error?.message ?? '戻せませんでした。'} [${b?.error?.code ?? r.status}]`);
+      notice = `「${item.title}」を通常の投稿へ戻しました。`;
+      await Promise.all([loadQuarantine(), load(true)]);
+    } catch (e) {
+      notice = (e as Error).message;
+    } finally {
+      quarantineBusy = false;
+    }
+  }
+
+  async function deleteQuarantine(item: QuarantineItem) {
+    // 830.A: 隔離した投稿は管理者が消せる
+    if (quarantineBusy || !confirm(`隔離した投稿「${item.title}」を削除しますか？元に戻せません。`)) return;
+    quarantineBusy = true;
+    try {
+      const r = await fetch(`/api/admin/quarantine/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(`${b?.error?.message ?? '削除できませんでした。'} [${b?.error?.code ?? r.status}]`);
+      notice = `隔離した投稿「${item.title}」を削除しました。`;
+      await loadQuarantine();
+    } catch (e) {
+      notice = (e as Error).message;
+    } finally {
+      quarantineBusy = false;
     }
   }
 
@@ -198,6 +258,36 @@
         <li class="panel">
           <span style="font-weight:700">{log.postTitle}</span>
           <span class="hint"> ・ 削除日時: {formatJst(log.deletedAt)} ・ 管理者: {log.adminName ?? '管理者'}</span>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</section>
+
+<section aria-label="隔離した投稿">
+  <h2>隔離した投稿（旧形式から移行できなかった投稿）</h2>
+  <p class="hint">取得時の遅延移行に失敗した投稿はここに隔離されます。通常の投稿へ戻すか、削除できます。</p>
+  {#if quarantineError}
+    <div class="panel"><p class="err" role="alert">{quarantineError}</p><button type="button" onclick={() => void loadQuarantine()}>再試行する</button></div>
+  {:else if quarantine.length === 0}
+    <p>隔離した投稿はありません。</p>
+  {:else}
+    <ul style="list-style:none;padding:0">
+      {#each quarantine as item (item.id)}
+        <li class="panel">
+          <span style="font-weight:700">{item.title}</span>
+          <span class="hint"> ・ 隔離日時: {formatJst(item.quarantinedAt)}{#if item.originalCreatedAt} ・ 元の投稿日時: {formatJst(item.originalCreatedAt)}{/if}</span>
+          <p class="err">理由: {item.reason}</p>
+          <p class="hint">元の投稿ID: {item.originalId}</p>
+          <details><summary>元の設定JSON</summary><pre style="white-space:pre-wrap">{JSON.stringify(item.settings, null, 2)}</pre></details>
+          <p style="display:flex;gap:.5rem;flex-wrap:wrap">
+            <button type="button" disabled={quarantineBusy} onclick={() => void restoreQuarantine(item)}>
+              <span class="material-symbols-rounded">restore</span> 通常の投稿へ戻す
+            </button>
+            <button class="secondary" type="button" disabled={quarantineBusy} onclick={() => void deleteQuarantine(item)}>
+              <span class="material-symbols-rounded">delete</span> 隔離した投稿を削除する
+            </button>
+          </p>
         </li>
       {/each}
     </ul>

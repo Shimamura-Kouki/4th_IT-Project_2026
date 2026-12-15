@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { getSession, verifyKey } from '$lib/server/auth';
 import { verifyTurnstile } from '$lib/server/turnstile';
 import { consumePostQuota, hashGuestToken, hashUserId } from '$lib/server/rateLimit';
+import { ensureMigratedPostById } from '$lib/server/migration';
 
 let schemaReady: Promise<void> | null = null;
 async function ensureSchema(sql: NonNullable<ReturnType<typeof getSql>>) {
@@ -141,7 +142,25 @@ export const GET: RequestHandler = async ({ url }) => {
 	const limitP = p(limit + 1);
 	const rows = (await sql.query(`${grouped} ${finalWhereSql} ${orderSql} LIMIT ${limitP}`, params)) as Array<any>;
 
-	const items = rows.slice(0, limit).map((r) => ({
+	// 74.A: 取得時の遅延移行。代表投稿が旧形式なら移行し、失敗したら隔離して一覧から外す。
+	const migratedRows: Array<any> = [];
+	for (const r of rows.slice(0, limit)) {
+		const migrated = await ensureMigratedPostById(sql, String(r.representative_id));
+		if (!migrated) continue;
+		migratedRows.push({
+			...r,
+			title: migrated.title,
+			description: migrated.description,
+			video_codec: migrated.video_codec,
+			audio_codec: migrated.audio_codec,
+			container: migrated.container,
+			settings_json: migrated.settings_json,
+			fingerprint: migrated.fingerprint,
+			version: migrated.version,
+			author_type: migrated.author_type
+		});
+	}
+	const items = migratedRows.map((r) => ({
 		id: r.representative_id,
 		title: r.title,
 		fingerprint: r.fingerprint,

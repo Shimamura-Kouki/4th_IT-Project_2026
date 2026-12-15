@@ -93,6 +93,7 @@ export function normalizeSettings(input: unknown): EncodeSettings {
 	const width = o.width == null ? null : isInt(o.width) && o.width > 1 ? Math.round(o.width / 2) * 2 : null;
 	const height = o.height == null ? null : isInt(o.height) && o.height > 1 ? Math.round(o.height / 2) * 2 : null;
 	const framerate = o.framerate == null ? null : typeof o.framerate === 'number' && Number.isFinite(o.framerate) && o.framerate > 0 ? o.framerate : null;
+	const audioChannels = isInt(o.audioChannels) && o.audioChannels >= 1 ? Math.min(8, o.audioChannels) : null;
 	const name = typeof o.name === 'string' ? o.name.replace(/\s+/g, ' ').trim().slice(0, 50) : '';
 
 	return {
@@ -105,6 +106,7 @@ export function normalizeSettings(input: unknown): EncodeSettings {
 		quantizer,
 		bitrateKbps,
 		audioBitrateKbps,
+		audioChannels,
 		width,
 		height,
 		framerate
@@ -126,6 +128,7 @@ export function presetFingerprint(settings: EncodeSettings): string {
 	if (settings.bitrateMode === 'quantizer') put('quantizer', settings.quantizer);
 	if (settings.bitrateMode !== 'quantizer') put('bitrateKbps', settings.bitrateKbps);
 	put('audioBitrateKbps', settings.audioBitrateKbps);
+	if (settings.audioChannels) put('audioChannels', settings.audioChannels);
 	if (settings.width) put('width', settings.width);
 	if (settings.height) put('height', settings.height);
 	if (settings.framerate) put('framerate', settings.framerate);
@@ -268,6 +271,16 @@ CREATE TABLE IF NOT EXISTS post_rate_limits (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS post_rate_limits_key_created_idx ON post_rate_limits (key_hash, created_at DESC);
+CREATE TABLE IF NOT EXISTS preset_quarantine (
+  id UUID PRIMARY KEY,
+  original_id UUID NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  row_json JSONB NOT NULL,
+  original_created_at TIMESTAMPTZ,
+  quarantined_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS preset_quarantine_quarantined_idx ON preset_quarantine (quarantined_at DESC);
 `;
 
 /** Neon HTTP は1リクエスト1文のため、マイグレーション文を分割して順番に実行する。 */

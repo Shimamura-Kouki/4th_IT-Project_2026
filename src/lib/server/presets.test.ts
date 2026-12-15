@@ -38,7 +38,7 @@ describe('preset helpers', () => {
 		const a = presetFingerprint(base);
 		const b = presetFingerprint({ ...base, name: '別名', title: '別タイトル' } as unknown as typeof base);
 		const reordered = presetFingerprint({
-			framerate: null, height: null, width: null, audioBitrateKbps: 128,
+			framerate: null, height: null, width: null, audioBitrateKbps: 128, audioChannels: null,
 			bitrateKbps: 5000, quantizer: 28, bitrateMode: 'quantizer',
 			audioCodec: 'aac', container: 'mp4', videoCodec: 'avc', name: '', version: 1
 		});

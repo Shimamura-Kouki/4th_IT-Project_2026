@@ -16,6 +16,8 @@ export interface EncodeSettings {
   /** kbps（476.B） */
   bitrateKbps: number;
   audioBitrateKbps: number;
+  /** 813: ダウンミックス先チャンネル数。null = 元のまま（161.A）。増やす方向はしない */
+  audioChannels: number | null;
   /** null = 元のまま */
   width: number | null;
   height: number | null;
@@ -54,7 +56,7 @@ export const clampKbps = (v:number) => Math.max(10, Math.round(v));
 export const evenRound = (v:number) => Math.max(2, Math.round(v/2)*2);
 export const defaultAudioForContainer = (c:ContainerId):AudioCodecId => c==='mp4' ? 'aac' : 'opus';
 export function makeDefaultSettings():EncodeSettings{
-  return { version:1, name:'', videoCodec:'avc', container:'mp4', audioCodec:'aac', bitrateMode:'quantizer', quantizer:28, bitrateKbps:5000, audioBitrateKbps:128, width:null, height:null, framerate:null };
+  return { version:1, name:'', videoCodec:'avc', container:'mp4', audioCodec:'aac', bitrateMode:'quantizer', quantizer:28, bitrateKbps:5000, audioBitrateKbps:128, audioChannels:null, width:null, height:null, framerate:null };
 }
 /** 72.A: コーデック・解像度・QPまたはビットレート・フレームレートの順 */
 export function autoTitle(s:EncodeSettings, fallback={width:0,height:0,fps:0}):string{
@@ -85,6 +87,7 @@ export function parseSettingsJson(text:string): { settings: EncodeSettings; noti
   if (typeof o.quantizer==='number'){ const c=clampQuantizer(s.videoCodec,o.quantizer); if(c!==o.quantizer) notices.push(`QPを${c}に丸めました`); s.quantizer=c; }
   if (typeof o.bitrateKbps==='number') s.bitrateKbps=clampKbps(o.bitrateKbps);
   if (typeof o.audioBitrateKbps==='number') s.audioBitrateKbps=clampKbps(o.audioBitrateKbps);
+  if (typeof o.audioChannels==='number' && o.audioChannels>=1) s.audioChannels=Math.min(8, Math.round(o.audioChannels));
   if (typeof o.width==='number'){ const e=evenRound(o.width); if(e!==o.width) notices.push(`幅を偶数 ${e} に直しました`); s.width=e; }
   if (typeof o.height==='number'){ const e=evenRound(o.height); if(e!==o.height) notices.push(`高さを偶数 ${e} に直しました`); s.height=e; }
   if (typeof o.framerate==='number'&&o.framerate>0) s.framerate=o.framerate;

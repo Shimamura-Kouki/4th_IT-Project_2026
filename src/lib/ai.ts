@@ -123,7 +123,7 @@ export function settingsDiff(before: EncodeSettings, after: EncodeSettings): str
   const label: Record<string, string> = {
     videoCodec: '映像コーデック', container: '容器', audioCodec: '音声コーデック',
     bitrateMode: 'レート制御', quantizer: 'QP', bitrateKbps: '映像ビットレート(kbps)',
-    audioBitrateKbps: '音声ビットレート(kbps)', width: '幅', height: '高さ', framerate: 'フレームレート'
+    audioBitrateKbps: '音声ビットレート(kbps)', audioChannels: '音声チャンネル', width: '幅', height: '高さ', framerate: 'フレームレート'
   };
   const fmt = (k: string, v: unknown) =>
     k === 'videoCodec' ? (CODECS[v as keyof typeof CODECS]?.label ?? String(v)) : v === null ? '元のまま' : String(v);
