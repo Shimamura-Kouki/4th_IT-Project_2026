@@ -26,6 +26,11 @@
   let jsonText = $state('');
   let firstVisit = $state(false);
   let sharing = $state(false);
+  let guestId = $state('');
+  let captchaToken = $state('');
+  let authenticated = $state(false);
+  let features = $state<{ turnstile: boolean; turnstileSiteKey: string | null }>({ turnstile: false, turnstileSiteKey: null });
+  let remainingPosts = $state<number | null>(null);
 
   const info = $derived(CODECS[settings.videoCodec]);
   const firstMeta = $derived(queue.find(q => q.meta)?.meta);
@@ -67,6 +72,27 @@
     } catch { /* 保存が壊れていても既定で続行 */ }
     const presetId = new URLSearchParams(location.search).get('preset');
     if (presetId) void loadSharedPreset(presetId);
+    // 25.A/32.A: 暗号学的にランダムなブラウザIDを localStorage に保持（本人確認には使わない）。
+    try {
+      let id = localStorage.getItem('bvth-guest-id');
+      if (!id) { id = crypto.randomUUID(); localStorage.setItem('bvth-guest-id', id); }
+      guestId = id || 'unidentified';
+    } catch { guestId = 'unidentified'; }
+    void (async () => {
+      try {
+        const f = await fetch('/api/features');
+        if (f.ok) features = await f.json();
+        const s = await fetch('/api/auth/openrouter/session');
+        if (s.ok) authenticated = Boolean((await s.json()).authenticated);
+        if (features.turnstile && features.turnstileSiteKey && !authenticated && !document.querySelector('script[data-bvth-turnstile]')) {
+          (window as unknown as { bvthTurnstileDone?: (t: string) => void }).bvthTurnstileDone = (t) => { captchaToken = t; };
+          const script = document.createElement('script');
+          script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js';
+          script.async = true; script.defer = true; script.dataset.bvthTurnstile = '1';
+          document.head.appendChild(script);
+        }
+      } catch { /* 未設定/オフラインでもブラウザ内エンコードは継続 */ }
+    })();
   });
   $effect(() => { // 前回使った設定を自動保存（482.A/483.A）
     if (encoding) return;
@@ -187,17 +213,25 @@
   async function sharePreset() {
     sharing = true;
     try {
+      // 認証済み投稿は再認証を要求し、失効時にゲストへ自動切替しない（53.A）。
+      const intent = authenticated ? 'openrouter' : 'guest';
       const res = await fetch('/api/presets', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-guest-id': guestId },
         body: JSON.stringify({
           title: settings.name.trim() || autoTitle(settings, { width: effW, height: effH, fps: effFps }),
-          settings: { ...settings, name: settings.name.trim() }
+          settings: { ...settings, name: settings.name.trim() },
+          intent,
+          ...(intent === 'guest' ? { turnstileToken: captchaToken } : {})
         })
       });
       const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body?.error?.message ?? `投稿に失敗しました (${res.status})`);
-      notices = [...notices, `共有プリセット「${body?.post?.title ?? ''}」を公開しました。一覧から確認できます。`];
+      if (!res.ok) {
+        if (body?.error?.code === 'turnstile_failed' || body?.error?.code === 'turnstile_required') captchaToken = '';
+        throw new Error(body?.error?.message ?? `投稿に失敗しました (${res.status})`);
+      }
+      if (typeof body?.remaining === 'number') remainingPosts = body.remaining;
+      notices = [...notices, `共有プリセット「${body?.post?.title ?? ''}」を公開しました（${body?.authorType === 'openrouter' ? 'OpenRouter認証済み' : 'ゲスト'}）。一覧から確認できます。`];
     } catch (e) {
       errorMsg = `プリセット投稿に失敗しました: ${(e as Error).message}`;
     } finally { sharing = false; }
@@ -356,6 +390,13 @@
         <video src={r.url} controls style="max-width:100%;max-height:360px;background:#000" aria-label="出力プレビュー"></video>
         <p><a class="btn" href={r.url} download={r.name}><span class="material-symbols-rounded">download</span> ダウンロードする</a>
         <button class="secondary" disabled={sharing || encoding} onclick={() => void sharePreset()}>{sharing ? '投稿中…' : 'この設定で投稿する'}</button></p>
+        {#if remainingPosts !== null}<p class="hint" role="status">この時間の残り投稿回数: {remainingPosts}件</p>{/if}
+        {#if features.turnstile && features.turnstileSiteKey && !authenticated}
+          <div class="panel" aria-label="Bot対策の確認">
+            <p class="hint">ゲスト投稿にはBot対策の確認が必要です（認証済み投稿では不要です）。</p>
+            <div class="cf-turnstile" data-sitekey={features.turnstileSiteKey} data-callback="bvthTurnstileDone"></div>
+          </div>
+        {/if}
         <p class="hint">完了ファイルは画面を離れるまでダウンロードできます（30分で消える仕様は次段階で厳密化）。</p>
       </div>
     {/each}

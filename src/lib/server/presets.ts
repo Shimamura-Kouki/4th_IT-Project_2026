@@ -178,6 +178,13 @@ CREATE TABLE IF NOT EXISTS preset_posts (
 CREATE INDEX IF NOT EXISTS preset_posts_fingerprint_created_idx ON preset_posts (fingerprint, created_at DESC);
 CREATE INDEX IF NOT EXISTS preset_posts_created_idx ON preset_posts (created_at DESC);
 CREATE INDEX IF NOT EXISTS preset_posts_codec_idx ON preset_posts (video_codec);
+CREATE TABLE IF NOT EXISTS post_rate_limits (
+  id BIGSERIAL PRIMARY KEY,
+  key_hash TEXT NOT NULL,
+  author_type TEXT NOT NULL CHECK (author_type IN ('guest', 'openrouter')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS post_rate_limits_key_created_idx ON post_rate_limits (key_hash, created_at DESC);
 `;
 
 /** Neon HTTP は1リクエスト1文のため、マイグレーション文を分割して順番に実行する。 */

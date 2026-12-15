@@ -7,12 +7,24 @@
   let offline = $state(false);
   let notice = $state('');
   let menuOpen = $state(false);
+  let auth = $state<{ configured: boolean; authenticated: boolean; admin: boolean; user: { name: string | null } | null }>({ configured: false, authenticated: false, admin: false, user: null });
+  async function refreshAuth() {
+    try {
+      const res = await fetch('/api/auth/openrouter/session');
+      if (res.ok) auth = await res.json();
+    } catch { /* オフライン時はゲスト表示のまま */ }
+  }
+  async function logout() {
+    try { await fetch('/api/auth/openrouter/logout', { method: 'POST' }); } catch {}
+    auth = { ...auth, authenticated: false, admin: false, user: null };
+  }
   function toggleTheme() {
     const dark = document.documentElement.dataset.theme !== 'dark';
     if (dark) document.documentElement.dataset.theme = 'dark'; else delete document.documentElement.dataset.theme;
     try { localStorage.setItem('bvth-theme', dark ? 'dark' : 'light'); } catch {}
   }
   onMount(() => {
+    void refreshAuth();
     offline = !navigator.onLine;
     const on = () => { offline = false; notice = 'オンラインに戻りました。'; setTimeout(() => (notice = ''), 4000); };
     const off = () => { offline = true; };
@@ -30,6 +42,14 @@
     <a href="/" aria-current={page.url.pathname === '/' ? 'page' : undefined} style="font-weight:{page.url.pathname === '/' ? 800 : 400}">エンコード</a>
     <a href="/presets" aria-current={page.url.pathname.startsWith('/presets') ? 'page' : undefined} style="font-weight:{page.url.pathname.startsWith('/presets') ? 800 : 400}">プリセット一覧</a>
     <button class="secondary" onclick={toggleTheme} aria-label="ダークモード切替"><span class="material-symbols-rounded">dark_mode</span></button>
+    {#if auth.configured && auth.authenticated}
+      <span class="hint" title="OpenRouter認証済み"><span class="material-symbols-rounded">verified</span> {auth.user?.name ?? 'OpenRouter認証済み'}</span>
+      <button class="secondary" onclick={() => void logout()} aria-label="ログアウト">ログアウト</button>
+    {:else if auth.configured}
+      <a href={`/api/auth/openrouter/login?redirect=${encodeURIComponent(page.url.pathname + page.url.search)}`}>OpenRouterでログイン</a>
+    {:else}
+      <span class="hint" title="OpenRouter認証は未設定">ゲスト投稿（OpenRouter認証は未設定）</span>
+    {/if}
   </nav>
 </header>
 {#if offline}<p role="status" style="margin:0;padding:.4rem 1rem;background:var(--panel)"><span class="material-symbols-rounded">cloud_off</span> オフラインです。ローカルAIとブラウザ内エンコードだけ使えます。サーバー機能は使えません（溜めて送信はしません）。</p>{/if}

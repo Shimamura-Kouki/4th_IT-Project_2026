@@ -41,12 +41,16 @@ npm ci
 すべて未設定でも起動します。未設定の間、共有プリセット等のサーバー機能は
 `{ "error": { "code": "...", "message": "..." } }` 形式の 503 を返し、エンコード画面は使えます。
 
-| 変数 | 用途 |
-| --- | --- |
-| `DATABASE_URL` | Neon PostgreSQL（次段階で使用） |
-| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile（次段階） |
-| `OPENROUTER_CLIENT_ID` / `OPENROUTER_CLIENT_SECRET` | OpenRouter OAuth（次段階） |
-| `ADMIN_OPENROUTER_USER_ID` | 単一管理者の OpenRouter ユーザーID（未設定時は管理者機能を無効化） |
+| 変数 | 用途 | 未設定時の挙動 |
+| --- | --- | --- |
+| `DATABASE_URL` | Neon PostgreSQL（プリセット投稿・一覧・詳細、レート制限記録） | 共有APIは 503 `database_not_configured`。ブラウザ内エンコードは利用可 |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile（ゲスト投稿のみ検証） | ゲスト投稿を 503 `turnstile_unavailable` で一時停止（無条件に無効化しない）。認証済み投稿は対象外 |
+| `OPENROUTER_CLIENT_ID` / `OPENROUTER_CLIENT_SECRET` | OpenRouter OAuth 2.0 + PKCE（`/api/auth/openrouter/callback`、HttpOnly Cookie セッション） | ログイン開始/コールバックは 503 `oauth_not_configured`。ゲスト投稿の導線は維持 |
+| `ADMIN_OPENROUTER_USER_ID` | 単一管理者の OpenRouter ユーザーIDとのサーバー照合 | 管理者削除を 403 `admin_disabled` で無効化 |
+
+`/api/features` は上記の設定フラグと公開サイトキー・制限値だけを返します（シークレットは返しません）。
+ゲスト投稿のレート制限は 1時間10件、認証済みは 1時間30件で、`post_rate_limits` にハッシュ化した識別子と共に記録します。
+投稿JSONは64KBが上限です。OAuthで得たAPIキーはDBに保存せず、暗号化したHttpOnly Cookieにだけ保持します。
 
 環境変数の実値は Vercel 側で管理します（881.A）。コードやログに秘密情報を書かないでください。
 
@@ -55,8 +59,11 @@ npm ci
 - SvelteKit 化（旧 Express + EJS は削除・移行済み。79.A）
 - 画面の骨格: `/`（エンコード）、`/presets`、`/presets/[id]`、`/presets/favorites`、`/presets/mine`、`/settings`、`/help`、`/admin`
 - エンコード画面の基本動作: Mediabunny で demux/mux し、DedicatedWorker 内で WebCodecs エンコード
-- プリセット投稿・一覧・検索・お気に入り・いいね、OpenRouter OAuth、Turnstile、レート制限、管理者削除、AI提案は次段階以降です。
-  第一段階では画面と型、環境変数未設定時のフォールバックのみ用意しています。
+- 共有プリセット: Neon 接続時の投稿・一覧（人気順/新着順・検索・コーデック絞り込み・ページング）・詳細を実装済み。
+- OpenRouter OAuth 2.0 + PKCE（コールバック `/api/auth/openrouter/callback`、HttpOnly Cookie セッション）、
+  Cloudflare Turnstile（ゲスト投稿のみ）、DB記録のレート制限（ゲスト10件/時・認証済み30件/時、識別子はハッシュ化）、
+  単一管理者ID照合による削除を実装済み。いずれも未設定時は安全に無効化/一時停止します。
+- お気に入り・いいね、AI提案、アカウント削除・暗号化永続保存（#12）は次段階以降です。
 - PWA の最小構成（manifest / service worker / Material Symbols アイコン）を含みます。アイコンは Google Icons（Material Symbols）のみを使います。
 
 ## ライセンス

@@ -36,6 +36,48 @@ test('未設定時 投稿・詳細API も 503 と error 形式を返す', async 
 	expect(detailBody.error?.code).toBe('database_not_configured');
 });
 
+test('未設定時の認証・Bot対策・管理者削除は安全に無効化される', async ({ request }) => {
+	const featuresRes = await request.get('/api/features');
+	expect(featuresRes.status()).toBe(200);
+	const features = await featuresRes.json();
+	expect(features.database).toBe(false);
+	expect(features.oauth).toBe(false);
+	expect(features.turnstile).toBe(false);
+	expect(features.admin).toBe(false);
+	expect(features.limits).toEqual({ guest: 10, authenticated: 30 });
+	expect(features.turnstileSiteKey).toBeNull();
+	expect(JSON.stringify(features)).not.toMatch(/secret|password|api[_-]?key/i);
+
+	const login = await request.get('/api/auth/openrouter/login');
+	expect(login.status()).toBe(503);
+	expect((await login.json()).error?.code).toBe('oauth_not_configured');
+	const callback = await request.get('/api/auth/openrouter/callback?code=fake&state=fake');
+	expect(callback.status()).toBe(503);
+	expect((await callback.json()).error?.code).toBe('oauth_not_configured');
+
+	const session = await request.get('/api/auth/openrouter/session');
+	expect(session.status()).toBe(200);
+	const sessionBody = await session.json();
+	expect(sessionBody.authenticated).toBe(false);
+	expect(sessionBody.user).toBeNull();
+	expect(sessionBody.admin).toBe(false);
+
+	const logout = await request.post('/api/auth/openrouter/logout');
+	expect(logout.status()).toBe(200);
+	expect((await logout.json()).ok).toBe(true);
+
+	const del = await request.delete('/api/admin/presets/00000000-0000-4000-8000-000000000001');
+	expect(del.status()).toBe(403);
+	expect((await del.json()).error?.code).toBe('admin_disabled');
+});
+
+test('未設定時は共通メニューにゲスト投稿と表示され、落ちない', async ({ page }) => {
+	await page.goto('/');
+	await page.getByRole('button', { name: 'メニューを開閉' }).click();
+	await expect(page.getByText('ゲスト投稿（OpenRouter認証は未設定）')).toBeVisible();
+	await expect(page.getByRole('heading', { name: '動画をエンコードする' })).toBeVisible();
+});
+
 test('通しエンコード: 動画を選んでエンコードし結果が出る', async ({ page }) => {
 	test.setTimeout(120_000);
 	await page.goto('/');

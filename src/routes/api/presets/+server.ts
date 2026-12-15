@@ -12,6 +12,9 @@ import {
 	type PresetPostRow
 } from '$lib/server/presets';
 import { randomUUID } from 'node:crypto';
+import { getSession, verifyKey } from '$lib/server/auth';
+import { verifyTurnstile } from '$lib/server/turnstile';
+import { consumePostQuota, hashGuestToken, hashUserId } from '$lib/server/rateLimit';
 
 let schemaReady: Promise<void> | null = null;
 async function ensureSchema(sql: NonNullable<ReturnType<typeof getSql>>) {
@@ -151,7 +154,7 @@ export const GET: RequestHandler = async ({ url }) => {
 	return json({ items, nextCursor, sort, limit });
 };
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, cookies }) => {
 	if (!hasDatabase()) return json(dbUnavailable().body, { status: dbUnavailable().status });
 	const sql = getSql();
 	if (!sql) return json(dbUnavailable().body, { status: dbUnavailable().status });
@@ -174,8 +177,35 @@ export const POST: RequestHandler = async ({ request }) => {
 		const { title, description } = normalizeTitleDescription(o, settings);
 		const fingerprint = presetFingerprint(settings);
 		const id = randomUUID();
-		// 認証済み投稿/OAuth/Turnstile/レート制限は次段階。現時点はゲスト投稿のみ受け付ける（認証区分はサーバー決定）。
-		const authorType = 'guest';
+
+		// 13.A: クライアント申告の author_type / provider_user_id は無視し、サーバー側でだけ区分を決める。
+		const wantsOpenRouter = o.intent === 'openrouter';
+		const session = getSession(cookies);
+		let authorType: 'guest' | 'openrouter' = 'guest';
+		let authorHash: string;
+		let quota;
+		if (wantsOpenRouter) {
+			// 53.A: 失効時はゲストへ自動降格せず、再認証を要求する。
+			if (!session) throw err('reauth_required', 'OpenRouter認証を確認できません。再認証してください。ゲスト投稿へ自動切替はしません。', 401);
+			const verified = await verifyKey(session.key);
+			if (!verified || verified.userId !== session.userId) {
+				throw err('reauth_required', 'OpenRouter接続が失効しました。再認証してください。', 401);
+			}
+			authorType = 'openrouter';
+			authorHash = hashUserId(session.userId);
+			quota = await consumePostQuota(sql, `auth:${authorHash}`, 'openrouter');
+		} else {
+			// 32.A/101.B/102.A: ブラウザIDはハッシュ化してDBに置き、IPは使わない。
+			const guestToken = request.headers.get('x-guest-id') ?? '';
+			if (!/^[A-Za-z0-9_-]{8,128}$/.test(guestToken)) {
+				throw err('invalid_guest_id', 'ゲスト識別子を確認できません。ページを再読み込みしてください。', 400);
+			}
+			// 69.A: Turnstile はゲスト投稿時のみ。未設定/障害時は投稿を一時停止する。
+			await verifyTurnstile(o.turnstileToken);
+			authorHash = hashGuestToken(guestToken);
+			quota = await consumePostQuota(sql, `guest:${authorHash}`, 'guest');
+		}
+
 		const rows = (await sql.query(
 			`INSERT INTO preset_posts (
 				id, title, description, version, video_codec, audio_codec, container, bitrate_mode,
@@ -201,14 +231,15 @@ export const POST: RequestHandler = async ({ request }) => {
 				JSON.stringify(settings),
 				fingerprint,
 				authorType,
-				null
+				authorHash
 			]
 		)) as PresetPostRow[];
-		return json({ post: publicPreset(rows[0]) }, { status: 201 });
+		return json({ post: publicPreset(rows[0]), authorType, limit: quota.limit, remaining: quota.remaining }, { status: 201 });
 	} catch (e) {
 		const code = (e as { code?: string }).code ?? 'invalid_request';
 		const status = (e as { status?: number }).status ?? 400;
 		const message = e instanceof Error ? e.message : '投稿を受け付けられませんでした。';
-		return json({ error: { code, message } }, { status });
+		const details = (e as { details?: unknown }).details;
+		return json({ error: { code, message, ...(details ? { details } : {}) } }, { status });
 	}
 };
