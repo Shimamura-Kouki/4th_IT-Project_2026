@@ -1,15 +1,14 @@
-# npmでインストールしたパッケージ
 node_modules/
-
-# TypeScriptのコンパイル結果
+.svelte-kit/
+build/
 dist/
-
-# 環境変数・秘密情報
+.vercel/
 .env
 .env.*
+!.env.example
+.npm-cache/
+.DS_Store
+*.local
 
-# Vercelがローカルで作成する設定情報
-.vercel/
-
-# npmのエラーログ
-npm-debug.log*
+.tools/
+.gh-config/
