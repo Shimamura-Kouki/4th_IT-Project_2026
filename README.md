@@ -18,7 +18,7 @@
 
 ## 開発手順
 
-Node.js の版は `.nvmrc`（24.20.0）に固定しています。npm で統一します（524.A）。
+Node.js の版は `.nvmrc`（22）に固定しています。Vercel の Function runtime は `nodejs22.x` に揃えています。npm で統一します（524.A）。
 
 ```sh
 npm ci        # 初回のみ（package-lock.json から復元）

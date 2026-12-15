@@ -11,7 +11,7 @@
     "test": "vitest run"
   },
   "engines": {
-    "node": "24.20.0"
+    "node": "22.x"
   },
   "dependencies": {
     "mediabunny": "^1.66.7"
