@@ -1,17 +1,71 @@
-# IT-Project_2026
+# Browser Video Transcoding Hub
 
-テスト用 2026/11/10
+ブラウザ内で動画をエンコードするアプリです。動画ファイルはブラウザから送信されません。
+仕様の正本は GitHub Issue #1（食い違う場合は #1 を優先）です。
 
-## 開発メモ
+## 使い方
 
-環境再構築
+1. トップページで動画ファイルを選ぶ（ドラッグ＆ドロップ／貼り付け／ボタン）。
+2. コーデック・容器・QPやビットレート・解像度・フレームレート・音声ビットレートを選ぶ。
+3. 「エンコードを開始する」を押す。完了すると自動でダウンロードが始まり、再生プレビューも出ます。
+
+- 映像コーデック: H.264 / H.265 / VP8 / VP9 / AV1。容器はコーデックから自動で決まり、変更できます。
+- 既定: H.264 + AAC の MP4、quantizer（QP）28。H.265 は QP32、VP9 / AV1 / VP8 は QP128（0〜255尺度）。
+- quantizer が使えない環境では、同じコーデックの variable + ビットレートへ切り替えてお知らせします。
+  ビットレート既定値は「画素数 × fps × コーデック係数」です（H.264=0.15、H.265=0.10、VP9=0.10、AV1=0.085、VP8=0.13、その他=0.15）。
+- 音声は常に再エンコードし、48kHz に統一します。AAC が使えない環境では Opus に切り替えます。
+- エンコードは DedicatedWorker で実行します。AIが未接続でも手動でエンコードできます。
+
+## 開発手順
+
+Node.js の版は `.nvmrc`（22）に固定しています。Vercel の Function runtime は `nodejs22.x` に揃えています。npm で統一します（524.A）。
 
 ```sh
+npm ci        # 初回のみ（package-lock.json から復元）
+npm run dev   # 開発サーバー
+npm run build # ビルド確認
+npm test      # 単体テスト（ビットレート式・QP既定値など）
+npm run check # 型チェック
+```
+
+共有PCなどでは、グローバル設定を変更せず、このリポジトリの中だけで作業してください。
+npm のキャッシュをリポジトリ内に置く例（PowerShell）:
+
+```powershell
+$env:npm_config_cache = "$PWD\.npm-cache"
 npm ci
 ```
 
-ローカルサーバー起動
+## 環境変数
 
-```sh
-npm run dev
-```
+すべて未設定でも起動します。未設定の間、共有プリセット等のサーバー機能は
+`{ "error": { "code": "...", "message": "..." } }` 形式の 503 を返し、エンコード画面は使えます。
+
+| 変数 | 用途 | 未設定時の挙動 |
+| --- | --- | --- |
+| `DATABASE_URL` | Neon PostgreSQL（プリセット投稿・一覧・詳細、レート制限記録） | 共有APIは 503 `database_not_configured`。ブラウザ内エンコードは利用可 |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile（ゲスト投稿のみ検証） | ゲスト投稿を 503 `turnstile_unavailable` で一時停止（無条件に無効化しない）。認証済み投稿は対象外 |
+| `OPENROUTER_CLIENT_ID` / `OPENROUTER_CLIENT_SECRET` | OpenRouter OAuth 2.0 + PKCE（`/api/auth/openrouter/callback`、HttpOnly Cookie セッション） | ログイン開始/コールバックは 503 `oauth_not_configured`。ゲスト投稿の導線は維持 |
+| `ADMIN_OPENROUTER_USER_ID` | 単一管理者の OpenRouter ユーザーIDとのサーバー照合 | 管理者削除を 403 `admin_disabled` で無効化 |
+
+`/api/features` は上記の設定フラグと公開サイトキー・制限値だけを返します（シークレットは返しません）。
+ゲスト投稿のレート制限は 1時間10件、認証済みは 1時間30件で、`post_rate_limits` にハッシュ化した識別子と共に記録します。
+投稿JSONは64KBが上限です。OAuthで得たAPIキーはDBに保存せず、暗号化したHttpOnly Cookieにだけ保持します。
+
+環境変数の実値は Vercel 側で管理します（881.A）。コードやログに秘密情報を書かないでください。
+
+## 現在の段階（第一段階）
+
+- SvelteKit 化（旧 Express + EJS は削除・移行済み。79.A）
+- 画面の骨格: `/`（エンコード）、`/presets`、`/presets/[id]`、`/presets/favorites`、`/presets/mine`、`/settings`、`/help`、`/admin`
+- エンコード画面の基本動作: Mediabunny で demux/mux し、DedicatedWorker 内で WebCodecs エンコード
+- 共有プリセット: Neon 接続時の投稿・一覧（人気順/新着順・検索・コーデック絞り込み・ページング）・詳細を実装済み。
+- OpenRouter OAuth 2.0 + PKCE（コールバック `/api/auth/openrouter/callback`、HttpOnly Cookie セッション）、
+  Cloudflare Turnstile（ゲスト投稿のみ）、DB記録のレート制限（ゲスト10件/時・認証済み30件/時、識別子はハッシュ化）、
+  単一管理者ID照合による削除を実装済み。いずれも未設定時は安全に無効化/一時停止します。
+- お気に入り・いいね、AI提案、アカウント削除・暗号化永続保存（#12）は次段階以降です。
+- PWA の最小構成（manifest / service worker / Material Symbols アイコン）を含みます。アイコンは Google Icons（Material Symbols）のみを使います。
+
+## ライセンス
+
+MIT License（`LICENSE` を参照）
