@@ -8,12 +8,12 @@
 import { clampQuantizer, defaultBitrateKbps, type EncodeSettings } from './settings';
 
 interface Job { id: string; file: Blob; settings: EncodeSettings; srcMeta: { width: number; height: number; fps: number } }
-const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
+const post = (m: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 const fail = (id: string, e: unknown) => post({ type: 'error', id, code: (e as { code?: string })?.code ?? 'encode_failed', message: e instanceof Error ? e.message : String(e) });
 
 async function canVideo(cfg: { codec: string; width: number; height: number; frameRate: number; quality: Quality; hardwareAcceleration: 'prefer-hardware' | 'prefer-software' }) {
   try {
-    return await canEncodeVideo(cfg.codec, {
+    return await canEncodeVideo(cfg.codec as Parameters<typeof canEncodeVideo>[0], {
       width: cfg.width,
       height: cfg.height,
       frameRate: cfg.frameRate,

@@ -16,6 +16,7 @@ export default defineConfig({
 		reuseExistingServer: !process.env.CI,
 		timeout: 180_000,
 		env: {
+			...process.env,
 			ADAPTER: 'node'
 		}
 	},

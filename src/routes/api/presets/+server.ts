@@ -1,6 +1,214 @@
-import { json } from '@sveltejs/kit';
-import type { RequestHandler } from './$types';
-// 第一段階のスタブ: DATABASE_URL 未設定でも落ちず、503 {error:{code,message}}（103.A）を返す。
-const unavailable = () => json({ error: { code: 'database_not_configured', message: '共有プリセット機能は次段階です（DATABASE_URL未設定）。ブラウザ内エンコードは利用できます。' } }, { status: 503 });
-export const GET: RequestHandler = async () => unavailable();
-export const POST: RequestHandler = async () => unavailable();
+﻿import { json, type RequestHandler } from '@sveltejs/kit';
+import { dbUnavailable, getSql, hasDatabase } from '$lib/server/db';
+import {
+	POST_JSON_MAX_BYTES,
+	err,
+	normalizeSettings,
+	normalizeTitleDescription,
+	parsePositiveInt,
+	presetFingerprint,
+	publicPreset,
+	applyPresetSchema,
+	type PresetPostRow
+} from '$lib/server/presets';
+import { randomUUID } from 'node:crypto';
+
+let schemaReady: Promise<void> | null = null;
+async function ensureSchema(sql: NonNullable<ReturnType<typeof getSql>>) {
+	if (!schemaReady) schemaReady = applyPresetSchema(sql);
+	return schemaReady;
+}
+
+function encodeCursor(row: { sortValue: string | number; created_at: string; id: string }) {
+	return Buffer.from(JSON.stringify(row)).toString('base64url');
+}
+function decodeCursor(v: string | null) {
+	if (!v) return null;
+	try {
+		const o = JSON.parse(Buffer.from(v, 'base64url').toString('utf8'));
+		if (!o || typeof o !== 'object') return null;
+		return o as { sortValue: string | number; created_at: string; id: string };
+	} catch {
+		return null;
+	}
+}
+
+export const GET: RequestHandler = async ({ url }) => {
+	if (!hasDatabase()) return json(dbUnavailable().body, { status: dbUnavailable().status });
+	const sql = getSql();
+	if (!sql) return json(dbUnavailable().body, { status: dbUnavailable().status });
+	await ensureSchema(sql);
+
+	const sort = url.searchParams.get('sort') === 'new' ? 'new' : 'popular'; // 87.A 既定は人気順
+	const limit = parsePositiveInt(url.searchParams.get('limit'), 20, 1, 100);
+	const q = (url.searchParams.get('q') ?? '').trim().slice(0, 100);
+	const codecs = (url.searchParams.get('codec') ?? '')
+		.split(',')
+		.map((s) => s.trim().toLowerCase())
+		.filter(Boolean);
+	const cursor = decodeCursor(url.searchParams.get('cursor'));
+
+	const where: string[] = [];
+	const params: unknown[] = [];
+	const p = (v: unknown) => {
+		params.push(v);
+		return `$${params.length}`;
+	};
+	if (q) {
+		const like = `%${q}%`;
+		const qp = p(like);
+		where.push(`(p.title ILIKE ${qp} OR COALESCE(p.description,'') ILIKE ${qp} OR p.video_codec ILIKE ${qp})`);
+	}
+	if (codecs.length) {
+		where.push(`p.video_codec = ANY(${p(codecs)}::text[])`);
+	}
+	const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+	// 63.A: 一覧は同一設定グループ単位。64.A: 代表はグループ内最新投稿。
+	// 87.A/88.A: 人気順=投稿回数多い順、同数は最新投稿が新しい順。新着順は26.A/176.Aに注意だがまず最新投稿順で返す。
+	const grouped = `
+		WITH grouped AS (
+			SELECT
+				p.fingerprint,
+				COUNT(*)::int AS post_count,
+				MIN(p.created_at) AS first_at,
+				MAX(p.created_at) AS latest_at,
+				BOOL_OR(p.author_type = 'openrouter') AS has_verified,
+				(ARRAY_AGG(p.id ORDER BY p.created_at DESC))[1] AS representative_id
+			FROM preset_posts p
+			${whereSql}
+			GROUP BY p.fingerprint
+		), rows AS (
+			SELECT
+				g.fingerprint,
+				g.post_count,
+				g.first_at,
+				g.latest_at,
+				g.has_verified,
+				g.representative_id,
+				rep.title,
+				rep.description,
+				rep.video_codec,
+				rep.audio_codec,
+				rep.container,
+				rep.bitrate_mode,
+				rep.quantizer,
+				rep.bitrate_kbps,
+				rep.audio_bitrate_kbps,
+				rep.width,
+				rep.height,
+				rep.framerate,
+				rep.settings_json,
+				rep.version,
+				rep.author_type,
+				rep.created_at,
+				rep.updated_at
+			FROM grouped g
+			JOIN preset_posts rep ON rep.id = g.representative_id
+		)
+		SELECT * FROM rows
+	`;
+
+	let cursorSql = '';
+	if (cursor && typeof cursor.created_at === 'string' && typeof cursor.id === 'string') {
+		if (sort === 'popular' && typeof cursor.sortValue === 'number') {
+			const cCount = p(cursor.sortValue);
+			const cAt = p(cursor.created_at);
+			const cId = p(cursor.id);
+			cursorSql = `WHERE (post_count < ${cCount} OR (post_count = ${cCount} AND (latest_at < ${cAt}::timestamptz OR (latest_at = ${cAt}::timestamptz AND representative_id < ${cId}::uuid))))`;
+		} else {
+			const cAt = p(cursor.created_at);
+			const cId = p(cursor.id);
+			cursorSql = `WHERE (latest_at < ${cAt}::timestamptz OR (latest_at = ${cAt}::timestamptz AND representative_id < ${cId}::uuid))`;
+		}
+	}
+
+	const orderSql = sort === 'popular' ? 'ORDER BY post_count DESC, latest_at DESC, representative_id DESC' : 'ORDER BY latest_at DESC, representative_id DESC';
+	const limitP = p(limit + 1);
+	const rows = (await sql.query(`${grouped} ${cursorSql} ${orderSql} LIMIT ${limitP}`)) as Array<any>;
+
+	const items = rows.slice(0, limit).map((r) => ({
+		id: r.representative_id,
+		title: r.title,
+		fingerprint: r.fingerprint,
+		postCount: Number(r.post_count),
+		firstAt: r.first_at,
+		latestAt: r.latest_at,
+		hasVerified: Boolean(r.has_verified),
+		representativeId: r.representative_id,
+		videoCodec: r.video_codec,
+		audioCodec: r.audio_codec,
+		container: r.container,
+		settings: r.settings_json,
+		authorType: r.author_type
+	}));
+
+	const last = rows.length > limit ? rows[limit - 1] : null;
+	const nextCursor = last
+		? encodeCursor({ sortValue: sort === 'popular' ? Number(last.post_count) : String(last.latest_at), created_at: String(last.latest_at), id: String(last.representative_id) })
+		: null;
+
+	return json({ items, nextCursor, sort, limit });
+};
+
+export const POST: RequestHandler = async ({ request }) => {
+	if (!hasDatabase()) return json(dbUnavailable().body, { status: dbUnavailable().status });
+	const sql = getSql();
+	if (!sql) return json(dbUnavailable().body, { status: dbUnavailable().status });
+	await ensureSchema(sql);
+
+	const text = await request.text();
+	if (new TextEncoder().encode(text).length > POST_JSON_MAX_BYTES) {
+		return json({ error: { code: 'payload_too_large', message: '投稿JSONは64KBまでです。' } }, { status: 413 });
+	}
+	let body: unknown;
+	try {
+		body = JSON.parse(text);
+	} catch {
+		return json({ error: { code: 'invalid_json', message: 'JSONの形式が不正です。' } }, { status: 400 });
+	}
+	try {
+		if (!body || typeof body !== 'object' || Array.isArray(body)) throw err('invalid_body', 'JSONボディが必要です。');
+		const o = body as Record<string, unknown>;
+		const settings = normalizeSettings(o.settings ?? o);
+		const { title, description } = normalizeTitleDescription(o, settings);
+		const fingerprint = presetFingerprint(settings);
+		const id = randomUUID();
+		// 認証済み投稿/OAuth/Turnstile/レート制限は次段階。現時点はゲスト投稿のみ受け付ける（認証区分はサーバー決定）。
+		const authorType = 'guest';
+		const rows = (await sql.query(
+			`INSERT INTO preset_posts (
+				id, title, description, version, video_codec, audio_codec, container, bitrate_mode,
+				quantizer, bitrate_kbps, audio_bitrate_kbps, width, height, framerate, settings_json, fingerprint, author_type, author_hash
+			) VALUES (
+				$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18
+			) RETURNING *`,
+			[
+				id,
+				title,
+				description,
+				settings.version,
+				settings.videoCodec,
+				settings.audioCodec,
+				settings.container,
+				settings.bitrateMode,
+				settings.bitrateMode === 'quantizer' ? settings.quantizer : null,
+				settings.bitrateMode === 'quantizer' ? null : settings.bitrateKbps,
+				settings.audioBitrateKbps,
+				settings.width,
+				settings.height,
+				settings.framerate,
+				JSON.stringify(settings),
+				fingerprint,
+				authorType,
+				null
+			]
+		)) as PresetPostRow[];
+		return json({ post: publicPreset(rows[0]) }, { status: 201 });
+	} catch (e) {
+		const code = (e as { code?: string }).code ?? 'invalid_request';
+		const status = (e as { status?: number }).status ?? 400;
+		const message = e instanceof Error ? e.message : '投稿を受け付けられませんでした。';
+		return json({ error: { code, message } }, { status });
+	}
+};

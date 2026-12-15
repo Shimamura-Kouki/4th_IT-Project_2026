@@ -25,6 +25,17 @@ test('未設定時 /api/presets は 503 と error 形式を返す', async ({ req
 	expect(typeof body.error?.message).toBe('string');
 });
 
+test('未設定時 投稿・詳細API も 503 と error 形式を返す', async ({ request }) => {
+	const post = await request.post('/api/presets', { data: { settings: {} } });
+	expect(post.status()).toBe(503);
+	const postBody = await post.json();
+	expect(postBody.error?.code).toBe('database_not_configured');
+	const detail = await request.get('/api/presets/00000000-0000-4000-8000-000000000001');
+	expect(detail.status()).toBe(503);
+	const detailBody = await detail.json();
+	expect(detailBody.error?.code).toBe('database_not_configured');
+});
+
 test('通しエンコード: 動画を選んでエンコードし結果が出る', async ({ page }) => {
 	test.setTimeout(120_000);
 	await page.goto('/');

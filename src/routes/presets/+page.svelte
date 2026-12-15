@@ -48,4 +48,4 @@
 </ul>
 {#if hasMore && !error}<p><button disabled={loading} onclick={() => void load()}>もっと見る</button></p>{/if}
 {#if notice}<p role="status">{notice}</p>{/if}
-<p class="hint">第一段階では画面と未設定時フォールバックのみです。投稿・検索の実データは次段階で接続します。</p>
+<p class="hint">共有データベース未設定時はこの一覧を利用できません（ブラウザ内エンコードは利用できます）。</p>

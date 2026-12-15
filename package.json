@@ -14,6 +14,7 @@
     "node": "22.x"
   },
   "dependencies": {
+    "@neondatabase/serverless": "1.0.2",
     "mediabunny": "^1.66.7"
   },
   "devDependencies": {

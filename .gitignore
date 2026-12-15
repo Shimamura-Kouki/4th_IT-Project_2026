@@ -7,13 +7,13 @@ dist/
 .env.*
 !.env.example
 .npm-cache/
-.DS_Store
-*.local
-
+.pw-browsers/
 .tools/
 .gh-config/
-
+.DS_Store
+*.local
 test-results/
 playwright-report/
 blob-report/
 playwright/.cache/
+check.log

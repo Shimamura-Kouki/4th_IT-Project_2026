@@ -25,6 +25,7 @@
   let savedList = $state<SavedSetting[]>([]);
   let jsonText = $state('');
   let firstVisit = $state(false);
+  let sharing = $state(false);
 
   const info = $derived(CODECS[settings.videoCodec]);
   const firstMeta = $derived(queue.find(q => q.meta)?.meta);
@@ -64,6 +65,8 @@
       firstVisit = !localStorage.getItem('bvth-seen');
       localStorage.setItem('bvth-seen', '1');
     } catch { /* 保存が壊れていても既定で続行 */ }
+    const presetId = new URLSearchParams(location.search).get('preset');
+    if (presetId) void loadSharedPreset(presetId);
   });
   $effect(() => { // 前回使った設定を自動保存（482.A/483.A）
     if (encoding) return;
@@ -180,6 +183,38 @@
   function importJson(text: string) {
     try { const { settings: s, notices: n } = parseSettingsJson(text); if (!confirm('今の設定を読み込んだ設定に置き換えますか？')) return; settings = s; keepRes = !s.width; bitrateTouched = true; notices = [...n, '設定JSONを読み込みました。']; }
     catch (e) { errorMsg = `${(e as Error).message}`; }
+  }
+  async function sharePreset() {
+    sharing = true;
+    try {
+      const res = await fetch('/api/presets', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: settings.name.trim() || autoTitle(settings, { width: effW, height: effH, fps: effFps }),
+          settings: { ...settings, name: settings.name.trim() }
+        })
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.error?.message ?? `投稿に失敗しました (${res.status})`);
+      notices = [...notices, `共有プリセット「${body?.post?.title ?? ''}」を公開しました。一覧から確認できます。`];
+    } catch (e) {
+      errorMsg = `プリセット投稿に失敗しました: ${(e as Error).message}`;
+    } finally { sharing = false; }
+  }
+  async function loadSharedPreset(id: string) {
+    try {
+      const res = await fetch(`/api/presets/${encodeURIComponent(id)}`);
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.error?.message ?? '取得できませんでした');
+      const s = body?.post?.settings;
+      if (!s) throw new Error('設定データがありません');
+      settings = parseSettingsJson(JSON.stringify(s)).settings;
+      keepRes = !settings.width; bitrateTouched = true;
+      notices = [...notices, `共有プリセット「${body.post.title}」を読み込みました。`];
+    } catch (e) {
+      errorMsg = `共有プリセットの読み込みに失敗しました: ${(e as Error).message}`;
+    }
   }
 </script>
 
@@ -320,7 +355,7 @@
         {#each r.notices as n}<p class="warn">{n}</p>{/each}
         <video src={r.url} controls style="max-width:100%;max-height:360px;background:#000" aria-label="出力プレビュー"></video>
         <p><a class="btn" href={r.url} download={r.name}><span class="material-symbols-rounded">download</span> ダウンロードする</a>
-        <button class="secondary" disabled title="プリセット投稿は次段階です（API未接続）">この設定で投稿する（次段階）</button></p>
+        <button class="secondary" disabled={sharing || encoding} onclick={() => void sharePreset()}>{sharing ? '投稿中…' : 'この設定で投稿する'}</button></p>
         <p class="hint">完了ファイルは画面を離れるまでダウンロードできます（30分で消える仕様は次段階で厳密化）。</p>
       </div>
     {/each}
