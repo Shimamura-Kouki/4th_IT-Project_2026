@@ -3,13 +3,16 @@ import { requireAdmin } from '$lib/server/admin';
 import { errorResponse, requireDb } from '$lib/server/actor';
 import { parsePositiveInt, publicPreset, type PresetPostRow } from '$lib/server/presets';
 
-/** 管理者ページの投稿一覧: 425.A 新しい順、426.A 検索可、95.B 削除は個別投稿のみ。 */
+/** 管理者ページの投稿一覧: 425.A 新しい順、426.A 検索可、95.B 削除は個別投稿のみ。
+ * 44.A: 認証済み投稿者の投稿履歴は本人と管理者のみ閲覧可能。authorHash指定でユーザー別履歴を返す
+ * （内部識別子はこの管理者APIでのみ返し、公開APIには出さない）。 */
 export const GET: RequestHandler = async ({ url, cookies }) => {
 	try {
 		requireAdmin(cookies);
 		const sql = await requireDb();
 		const limit = parsePositiveInt(url.searchParams.get('limit'), 20, 1, 100);
 		const q = (url.searchParams.get('q') ?? '').trim().slice(0, 100);
+		const authorHash = (url.searchParams.get('authorHash') ?? '').trim();
 		let cursor: { created_at: string; id: string } | null = null;
 		const cursorRaw = url.searchParams.get('cursor');
 		if (cursorRaw) {
@@ -28,7 +31,10 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 		const where: string[] = [];
 		if (q) {
 			const qp = p(`%${q}%`);
-			where.push(`(p.title ILIKE ${qp} OR COALESCE(p.description,'') ILIKE ${qp} OR p.video_codec ILIKE ${qp} OR p.id::text ILIKE ${qp})`);
+			where.push(`(p.title ILIKE ${qp} OR COALESCE(p.description,'') ILIKE ${qp} OR p.video_codec ILIKE ${qp} OR p.id::text ILIKE ${qp} OR COALESCE(p.author_name,'') ILIKE ${qp})`);
+		}
+		if (/^[0-9a-f]{64}$/.test(authorHash)) {
+			where.push(`p.author_hash = ${p(authorHash)}`);
 		}
 		if (cursor) {
 			const cAt = p(cursor.created_at);
@@ -45,7 +51,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 			LIMIT ${limitP}`,
 			params
 		)) as PresetPostRow[];
-		const items = rows.slice(0, limit).map((r) => publicPreset(r));
+		const items = rows.slice(0, limit).map((r) => ({ ...publicPreset(r), authorHash: r.author_hash }));
 		const last = rows.length > limit ? rows[limit - 1] : null;
 		return json({
 			items,

@@ -3,6 +3,7 @@ import { dbUnavailable, getSql, hasDatabase } from '$lib/server/db';
 import {
 	POST_JSON_MAX_BYTES,
 	err,
+	normalizeMeasured,
 	normalizeSettings,
 	normalizeTitleDescription,
 	parsePositiveInt,
@@ -16,6 +17,8 @@ import { getSession, verifyKey } from '$lib/server/auth';
 import { verifyTurnstile } from '$lib/server/turnstile';
 import { consumePostQuota, hashGuestToken, hashUserId } from '$lib/server/rateLimit';
 import { ensureMigratedPostById } from '$lib/server/migration';
+import { assertCapacityForPost } from '$lib/server/capacity';
+import { authorDisplayName } from '$lib/server/presets';
 
 let schemaReady: Promise<void> | null = null;
 async function ensureSchema(sql: NonNullable<ReturnType<typeof getSql>>) {
@@ -51,6 +54,8 @@ export const GET: RequestHandler = async ({ url }) => {
 		.map((s) => s.trim().toLowerCase())
 		.filter(Boolean);
 	const cursor = decodeCursor(url.searchParams.get('cursor'));
+	// 709.A: 実測値の有無で絞り込める。
+	const measuredFilter = url.searchParams.get('measured');
 
 	const where: string[] = [];
 	const params: unknown[] = [];
@@ -63,6 +68,10 @@ export const GET: RequestHandler = async ({ url }) => {
 		const qp = p(`%${q}%`);
 		where.push(`EXISTS (SELECT 1 FROM preset_posts s WHERE s.fingerprint = rows.fingerprint
 			AND (s.title ILIKE ${qp} OR COALESCE(s.description,'') ILIKE ${qp} OR s.video_codec ILIKE ${qp}))`);
+	}
+	if (measuredFilter === 'with' || measuredFilter === 'without') {
+		const exists = `EXISTS (SELECT 1 FROM preset_posts mp JOIN preset_measured_values mv ON mv.post_id = mp.id WHERE mp.fingerprint = rows.fingerprint)`;
+		where.push(measuredFilter === 'with' ? exists : `NOT ${exists}`);
 	}
 	if (codecs.length) {
 		where.push(`rows.video_codec = ANY(${p(codecs)}::text[])`);
@@ -114,6 +123,7 @@ export const GET: RequestHandler = async ({ url }) => {
 				rep.settings_json,
 				rep.version,
 				rep.author_type,
+				rep.author_name,
 				rep.created_at,
 				rep.updated_at
 			FROM grouped g
@@ -175,7 +185,9 @@ export const GET: RequestHandler = async ({ url }) => {
 		audioCodec: r.audio_codec,
 		container: r.container,
 		settings: r.settings_json,
-		authorType: r.author_type
+		authorType: r.author_type,
+		// 567.A: 投稿者表示名（ゲストは「ゲスト」）。
+		authorName: authorDisplayName(r.author_type, r.author_name)
 	}));
 
 	const last = rows.length > limit ? rows[limit - 1] : null;
@@ -208,6 +220,8 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 		const settings = normalizeSettings(o.settings ?? o);
 		const { title, description } = normalizeTitleDescription(o, settings);
 		const fingerprint = presetFingerprint(settings);
+		// 170.B/248.B/251.A: 実測値は出力容量のみをバイト数で受け取る。
+		const measured = normalizeMeasured(o.measured);
 		const id = randomUUID();
 
 		// 13.A: クライアント申告の author_type / provider_user_id は無視し、サーバー側でだけ区分を決める。
@@ -215,6 +229,7 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 		const session = getSession(cookies);
 		let authorType: 'guest' | 'openrouter' = 'guest';
 		let authorHash: string;
+		let authorName: string | null = null;
 		let quota;
 		if (wantsOpenRouter) {
 			// 53.A: 失効時はゲストへ自動降格せず、再認証を要求する。
@@ -225,6 +240,9 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 			}
 			authorType = 'openrouter';
 			authorHash = hashUserId(session.userId);
+			authorName = session.name;
+			// 281.A: 容量は投稿のたびに確認する（確認不能時は全員停止 283.B）。
+			await assertCapacityForPost(sql, 'openrouter');
 			quota = await consumePostQuota(sql, `auth:${authorHash}`, 'openrouter');
 		} else {
 			// 32.A/101.B/102.A: ブラウザIDはハッシュ化してDBに置き、IPは使わない。
@@ -235,15 +253,17 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 			// 69.A: Turnstile はゲスト投稿時のみ。未設定/障害時は投稿を一時停止する。
 			await verifyTurnstile(o.turnstileToken);
 			authorHash = hashGuestToken(guestToken);
+			// 71.A/279.A/280.A: 残量不足でゲスト停止中なら止めてログインを案内する。
+			await assertCapacityForPost(sql, 'guest');
 			quota = await consumePostQuota(sql, `guest:${authorHash}`, 'guest');
 		}
 
 		const rows = (await sql.query(
 			`INSERT INTO preset_posts (
 				id, title, description, version, video_codec, audio_codec, container, bitrate_mode,
-				quantizer, bitrate_kbps, audio_bitrate_kbps, width, height, framerate, settings_json, fingerprint, author_type, author_hash
+				quantizer, bitrate_kbps, audio_bitrate_kbps, width, height, framerate, settings_json, fingerprint, author_type, author_hash, author_name
 			) VALUES (
-				$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18
+				$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19
 			) RETURNING *`,
 			[
 				id,
@@ -263,10 +283,21 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 				JSON.stringify(settings),
 				fingerprint,
 				authorType,
-				authorHash
+				authorHash,
+				authorName
 			]
 		)) as PresetPostRow[];
-		return json({ post: publicPreset(rows[0]), authorType, limit: quota.limit, remaining: quota.remaining }, { status: 201 });
+		// 実測値を投稿に紐付けて保存する（173.A: 詳細で全投稿分を出す）。
+		for (const [i, m] of measured.entries()) {
+			await sql.query(
+				'INSERT INTO preset_measured_values (id, post_id, size_bytes, position) VALUES ($1::uuid, $2::uuid, $3::bigint, $4::int)',
+				[randomUUID(), id, m.sizeBytes, i]
+			);
+		}
+		return json(
+			{ post: { ...publicPreset(rows[0]), measured }, authorType, limit: quota.limit, remaining: quota.remaining },
+			{ status: 201 }
+		);
 	} catch (e) {
 		const code = (e as { code?: string }).code ?? 'invalid_request';
 		const status = (e as { status?: number }).status ?? 400;

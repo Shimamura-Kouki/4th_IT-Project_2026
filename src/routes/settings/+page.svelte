@@ -21,6 +21,12 @@
   let promptApi = $state('');
   let localProgress = $state<{ progress: number; text: string } | null>(null);
   let localBusy = $state(false);
+  // アカウント削除（587.B/605〜614.A）。入口は設定ページ（614.A）。
+  let auth = $state<{ configured: boolean; authenticated: boolean; user: { name: string | null } | null }>({ configured: false, authenticated: false, user: null });
+  let deleteStep = $state<0 | 1 | 2>(0);
+  let deleteAck = $state(false);
+  let deletingAccount = $state(false);
+  let accountDeleted = $state('');
   let localError = $state('');
 
   const filteredModels = $derived(
@@ -36,7 +42,30 @@
     await detectDevice();
     promptApi = await detectPromptApi();
     await refreshLocalCache();
+    try {
+      const r = await fetch('/api/auth/openrouter/session');
+      if (r.ok) auth = await r.json();
+    } catch {}
   });
+
+  async function deleteAccount() {
+    if (deletingAccount || !deleteAck) return;
+    deletingAccount = true; errorMsg = '';
+    try {
+      const r = await fetch('/api/auth/openrouter/delete-account', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirm: true })
+      });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(`${b?.error?.message ?? 'アカウントを削除できませんでした。'} [${b?.error?.code ?? r.status}]`);
+      // 610.A 完了と出す。612.A ログアウト済み。613.A 同じアカウントで再び使える。
+      accountDeleted = `アカウント削除が完了しました。自分の投稿${b.deleted?.posts ?? 0}件・サーバー分のお気に入り${b.deleted?.favorites ?? 0}件・いいね${b.deleted?.likes ?? 0}件を削除し、ログアウトしました。同じOpenRouterアカウントで再びログインして使うこともできます。`;
+      auth = { ...auth, authenticated: false, user: null };
+      deleteStep = 0; deleteAck = false;
+    } catch (e) { showError(e); }
+    finally { deletingAccount = false; }
+  }
 
   function showError(e: unknown) {
     errorMsg = `${(e as Error).message} [${(e as { code?: string }).code ?? 'error'}]`;
@@ -214,4 +243,34 @@
 
 <section class="panel"><h2>ブラウザ保存データ</h2>
   <p><button onclick={clearLast}>前回使った設定を消す</button> <button class="secondary" onclick={clearBrowser}>ブラウザ保存データをまとめて消す</button></p></section>
-<section class="panel"><h2>アカウント</h2><p class="hint">ログインは共通メニューから行えます。アカウント削除は次段階です。</p></section>
+<section class="panel" aria-labelledby="account-h">
+  <h2 id="account-h"><span class="material-symbols-rounded">person</span> アカウント</h2>
+  <p class="hint">ログインは共通メニューから行えます。</p>
+  {#if accountDeleted}<p class="ok" role="status">{accountDeleted}</p>{/if}
+  {#if auth.authenticated}
+    <p role="status">ログイン中: {auth.user?.name ?? 'OpenRouter認証済み'}</p>
+    {#if deleteStep === 0}
+      <p><button class="secondary" type="button" onclick={() => (deleteStep = 1)}>
+        <span class="material-symbols-rounded">delete</span> アカウントを削除する</button></p>
+    {:else}
+      <!-- 606.A 確認を出す。611.A 前に書き出しの案内。609.A 取り消せない。 -->
+      <div class="panel">
+        <h3>アカウント削除の確認</h3>
+        <p>自分の投稿・サーバー分のお気に入り・いいねを全部物理削除し、ログアウトします。削除は取り消せません。
+          このブラウザに保存したお気に入り・下書き・保存済み設定は消えません。</p>
+        <p class="hint">削除前に必要な設定は書き出しておいてください:
+          <a href="/presets/mine">自分の投稿一覧</a>から各投稿の設定JSONを確認できます。
+          エンコード画面では保存済み設定をJSONで書き出せます。</p>
+        <label style="font-weight:400"><input type="checkbox" bind:checked={deleteAck} />
+          削除が取り消せないことを理解しました</label>
+        <p style="display:flex;gap:.6rem;flex-wrap:wrap">
+          <button type="button" disabled={!deleteAck || deletingAccount} onclick={() => void deleteAccount()}>
+            {deletingAccount ? '削除中…' : 'アカウントを削除する（取り消せません）'}</button>
+          <button class="secondary" type="button" disabled={deletingAccount} onclick={() => { deleteStep = 0; deleteAck = false; }}>キャンセルする</button>
+        </p>
+      </div>
+    {/if}
+  {:else}
+    <p class="hint">ゲストはアカウント削除の対象外です。ログインするとここから削除できます。</p>
+  {/if}
+</section>

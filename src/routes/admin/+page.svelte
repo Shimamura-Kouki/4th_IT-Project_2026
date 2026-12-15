@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { formatJst } from '$lib/format';
+  import { formatBytes, formatJst } from '$lib/format';
 
   interface AdminPost {
     id: string;
@@ -10,6 +10,8 @@
     audioCodec: string;
     container: string;
     authorType: string;
+    authorName?: string;
+    authorHash?: string | null;
     createdAt: string;
     likeCount: number;
   }
@@ -48,6 +50,11 @@
   let quarantineError = $state('');
   let quarantineBusy = $state(false);
 
+  // 513.A/837.A: 容量の残量は管理者ページを開いたときに取得する。
+  let capacity = $state<{ known: boolean; usedBytes: number | null; limitBytes: number | null; remainingBytes: number | null; remainingPercent: number | null; guestStopped: boolean; reason: string | null } | null>(null);
+  let capacityError = $state('');
+  // 44.A: ユーザー別履歴の絞り込み（管理者のみ）。
+  let authorFilter = $state<{ hash: string; name: string } | null>(null);
   let logs = $state<DeletionLog[]>([]);
   let logQ = $state('');
   let logError = $state('');
@@ -58,7 +65,7 @@
       const p = Number(localStorage.getItem('bvth-page-size'));
       if ([20, 50, 100].includes(p)) pageSize = p;
     } catch {}
-    await Promise.all([load(true), loadLogs(), loadQuarantine()]);
+    await Promise.all([load(true), loadLogs(), loadQuarantine(), loadCapacity()]);
   });
 
   async function load(reset = false) {
@@ -67,6 +74,7 @@
     try {
       const u = new URLSearchParams({ limit: String(pageSize) });
       if (q.trim()) u.set('q', q.trim());
+      if (authorFilter) u.set('authorHash', authorFilter.hash);
       if (!reset && cursor) u.set('cursor', cursor);
       const r = await fetch(`/api/admin/presets?${u}`);
       const b = await r.json().catch(() => ({}));
@@ -78,6 +86,25 @@
     } finally {
       loading = false;
     }
+  }
+
+  async function loadCapacity() {
+    capacityError = '';
+    try {
+      const r = await fetch('/api/admin/capacity');
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(`${b?.error?.message ?? '容量の残量を取得できませんでした。'} [${b?.error?.code ?? r.status}]`);
+      capacity = b.capacity ?? null;
+    } catch (e) {
+      capacityError = (e as Error).message;
+    }
+  }
+
+  function showAuthorHistory(post: AdminPost) {
+    if (!post.authorHash) return;
+    authorFilter = { hash: post.authorHash, name: post.authorName ?? '投稿者' };
+    cursor = null;
+    void load(true);
   }
 
   async function loadLogs() {
@@ -178,8 +205,32 @@
 <p class="hint">投稿の削除は個別投稿のみで、物理削除です（取り消せません）。管理者は30日制限を受けません。削除ログは90日で消えます。</p>
 {#if notice}<p role="status">{notice}</p>{/if}
 
+<section class="panel" aria-label="容量の残量">
+  <h2><span class="material-symbols-rounded">database</span> 容量の残量</h2>
+  {#if capacityError}
+    <p class="err" role="alert">{capacityError}</p>
+    <button type="button" onclick={() => void loadCapacity()}>再試行する</button>
+  {:else if capacity?.known}
+    <p role="status">使用量 {formatBytes(capacity.usedBytes)} / 上限 {formatBytes(capacity.limitBytes)}
+      ・ 残量 {formatBytes(capacity.remainingBytes)}（{capacity.remainingPercent}%）</p>
+    {#if capacity.guestStopped}
+      <p class="warn" role="status">残量が少ないためゲスト投稿を停止中です（残量30%まで回復すると自動再開します）。認証済み投稿はできます。</p>
+    {:else}
+      <p class="hint">ゲスト投稿は通常通り受け付けています（残量20%未満で停止、30%で再開）。</p>
+    {/if}
+  {:else if capacity}
+    <p class="warn" role="status">容量を確認できません。{capacity.reason ?? ''} 確認できない間は全員の投稿を止めています。</p>
+  {:else}
+    <p role="status">容量の残量を取得中です…</p>
+  {/if}
+</section>
+
 <section aria-label="投稿一覧">
   <h2>投稿一覧（新しい順）</h2>
+  {#if authorFilter}
+    <p role="status">「{authorFilter.name}」の投稿履歴を表示中です。
+      <button class="secondary" type="button" onclick={() => { authorFilter = null; cursor = null; void load(true); }}>絞り込みを解除する</button></p>
+  {/if}
   <form onsubmit={(e) => { e.preventDefault(); void load(true); }} style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:end">
     <label style="flex:1;min-width:200px">検索 <input bind:value={q} placeholder="タイトル・説明・コーデック・投稿ID" style="width:100%" /></label>
     <label>表示件数
@@ -201,12 +252,17 @@
           <a href={`/presets/${post.id}`} style="font-weight:700">{post.title}</a>
           <span class="hint">
             {post.videoCodec} / {post.container} / {post.audioCodec}
-            ・ 投稿者: {post.authorType === 'openrouter' ? '認証済みユーザー' : 'ゲスト'}
+            ・ 投稿者: {post.authorName ?? (post.authorType === 'openrouter' ? '認証済みユーザー' : 'ゲスト')}
             ・ いいね{post.likeCount}件 ・ {formatJst(post.createdAt)}
           </span>
           {#if post.description}<p>{post.description}</p>{/if}
           <p class="hint">投稿ID: {post.id}</p>
           <p>
+            {#if post.authorHash}
+              <button class="secondary" type="button" onclick={() => showAuthorHistory(post)}>
+                <span class="material-symbols-rounded">history</span> この投稿者の履歴を見る
+              </button>
+            {/if}
             <button class="secondary" type="button" onclick={() => startDelete(post)}>
               <span class="material-symbols-rounded">delete</span> この投稿を削除する
             </button>

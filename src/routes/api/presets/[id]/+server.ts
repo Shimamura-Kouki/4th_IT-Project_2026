@@ -10,6 +10,8 @@ import {
 	normalizeTitleDescription,
 	presetFingerprint,
 	publicPreset,
+	authorDisplayName,
+	summarizeMeasured,
 	type PresetPostRow
 } from '$lib/server/presets';
 import { hashUserId } from '$lib/server/rateLimit';
@@ -61,9 +63,29 @@ export const GET: RequestHandler = async ({ params, cookies, request }) => {
 			)) as Array<unknown>;
 			liked = likeRows.length > 0;
 		}
+		// 171.A/173.A/388.A/723.A: 実測値は詳細だけに、グループ全投稿分を新しい投稿順で出す。
+		// 777.A: 実測値の投稿者も出す。724.A: 無い場合は空（画面では何も出さない）。
+		const measuredRows = (await sql.query(
+			`SELECT mv.size_bytes, mv.position, p.id AS post_id, p.author_type, p.author_name, p.created_at
+			 FROM preset_measured_values mv
+			 JOIN preset_posts p ON p.id = mv.post_id
+			 WHERE p.fingerprint = $1
+			 ORDER BY p.created_at DESC, mv.position ASC`,
+			[row.fingerprint]
+		)) as Array<{ size_bytes: string | number; post_id: string; author_type: string; author_name: string | null; created_at: string }>;
+		const measured = measuredRows.map((m) => ({
+			sizeBytes: Number(m.size_bytes),
+			postId: m.post_id,
+			authorType: m.author_type,
+			authorName: authorDisplayName(m.author_type, m.author_name),
+			createdAt: m.created_at
+		}));
 		return json({
 			post: {
 				...publicPreset(row),
+				measured,
+				// 722.B: 合計と平均も出す。
+				measuredSummary: summarizeMeasured(measured),
 				isOwn,
 				editable: isOwn && isWithinEditDeleteDeadline(row.created_at),
 				liked
@@ -115,10 +137,10 @@ export const PUT: RequestHandler = async ({ params, cookies, request }) => {
 				INSERT INTO preset_posts (
 					id, title, description, version, video_codec, audio_codec, container, bitrate_mode,
 					quantizer, bitrate_kbps, audio_bitrate_kbps, width, height, framerate, settings_json,
-					fingerprint, author_type, author_hash, is_edit_derived, edited_from_id
+					fingerprint, author_type, author_hash, author_name, is_edit_derived, edited_from_id
 				) SELECT
 					$1::uuid, $2, $3, $4::int, $5, $6, $7, $8, $9::int, $10::int, $11::int, $12::int, $13::int, $14::double precision, $15::jsonb,
-					$16, 'openrouter', $17, TRUE, $18::uuid
+					$16, 'openrouter', $17, $19, TRUE, $18::uuid
 				WHERE EXISTS (SELECT 1 FROM preset_posts WHERE id = $18::uuid AND author_hash = $17)
 				RETURNING *
 			),
@@ -154,10 +176,13 @@ export const PUT: RequestHandler = async ({ params, cookies, request }) => {
 				JSON.stringify(settings),
 				fingerprint,
 				hash,
-				id
+				id,
+				row.author_name ?? null
 			]
 		)) as PresetPostRow[];
 		if (!rows.length) throw err('not_found', 'プリセットが見つかりません。', 404);
+		// 編集後も実測値を引き継ぐ（721.A: 投稿後に追加はできないが、編集で消えもしない）。
+		await sql.query('UPDATE preset_measured_values SET post_id = $1::uuid WHERE post_id = $2::uuid', [newId, id]);
 		await cleanupOrphanGroupData(sql);
 		return json({ post: publicPreset(rows[0]), previousId: id });
 	} catch (e) {

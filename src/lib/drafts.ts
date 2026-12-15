@@ -12,6 +12,8 @@ export const DRAFTS_STORAGE_KEY = 'bvth-post-drafts';
 export interface MeasuredValue {
 	/** 出力ファイル容量（バイト） */
 	sizeBytes: number;
+	/** 元ファイル容量（バイト）。717.Bの警告用で、このブラウザ内だけに持ち投稿には含めない（248.B）。 */
+	sourceSizeBytes?: number;
 }
 
 export interface PostDraft {
@@ -57,7 +59,12 @@ function parseDraft(raw: unknown): PostDraft {
 	const measured: MeasuredValue[] = Array.isArray(raw.measured)
 		? raw.measured
 				.filter(isRecord)
-				.map((m) => ({ sizeBytes: typeof m.sizeBytes === 'number' && m.sizeBytes >= 0 ? Math.round(m.sizeBytes) : 0 }))
+				.map((m) => ({
+					sizeBytes: typeof m.sizeBytes === 'number' && m.sizeBytes >= 0 ? Math.round(m.sizeBytes) : 0,
+					...(typeof m.sourceSizeBytes === 'number' && m.sourceSizeBytes > 0
+						? { sourceSizeBytes: Math.round(m.sourceSizeBytes) }
+						: {})
+				}))
 				.filter((m) => m.sizeBytes > 0)
 		: [];
 	return {

@@ -9,7 +9,7 @@
   import AiExplain from '$lib/AiExplain.svelte';
   import PresetActions from '$lib/PresetActions.svelte';
   import { getGuestId, loadBrowserFavorites } from '$lib/browserFavorites';
-  import { formatJst } from '$lib/format';
+  import { formatBytes, formatJst } from '$lib/format';
 
   let data = $state<Record<string, any> | null>(null);
   let error = $state('');
@@ -203,7 +203,7 @@
       {CODECS[data.videoCodec as keyof typeof CODECS]?.label ?? data.videoCodec} / {data.container} / {String(data.audioCodec).toUpperCase()}
       ・ 投稿{data.group?.postCount ?? 1}件 ・ いいね{data.likeCount ?? 0}件
       {#if data.group?.hasVerified}・認証済み投稿あり{/if}
-      ・ 投稿者: {data.authorType === 'openrouter' ? '認証済みユーザー' : 'ゲスト'}
+      ・ 投稿者: {data.authorName ?? (data.authorType === 'openrouter' ? '認証済みユーザー' : 'ゲスト')}
     </p>
     <p class="hint">
       投稿日時: {formatJst(data.createdAt)}
@@ -240,6 +240,18 @@
       <p class="hint">この投稿は編集・削除できる期間を過ぎています。</p>
     {/if}
 
+    {#if data.measured?.length}
+      <!-- 171.A/173.A: 実測値は詳細だけに全投稿分。722.B 合計・平均、777.A 投稿者も出す。 -->
+      <section class="panel" aria-labelledby="measured-h">
+        <h2 id="measured-h"><span class="material-symbols-rounded">straighten</span> 実測値（出力容量）</h2>
+        <p class="hint">合計 {formatBytes(data.measuredSummary?.totalBytes)} / 平均 {formatBytes(data.measuredSummary?.averageBytes)}（{data.measuredSummary?.count ?? data.measured.length}件、新しい投稿順）</p>
+        <ul>
+          {#each data.measured as m}
+            <li>{formatBytes(m.sizeBytes)} <span class="hint">投稿者: {m.authorName} ・ {formatJst(m.createdAt)}</span></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
     <section class="panel" aria-labelledby="compat-h">
       <h2 id="compat-h"><span class="material-symbols-rounded">smart_toy</span> このブラウザでの対応と互換変換</h2>
       {#if supported === null}<p class="hint">{supportNote || '対応状況を確認中です…'}</p>

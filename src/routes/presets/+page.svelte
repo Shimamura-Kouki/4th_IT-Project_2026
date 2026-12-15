@@ -4,9 +4,9 @@
   import type { EncodeSettings } from '$lib/settings';
   import PresetActions from '$lib/PresetActions.svelte';
   import { getGuestId, loadBrowserFavorites } from '$lib/browserFavorites';
-  interface Group { id: string; title: string; fingerprint: string; postCount: number; likeCount: number; latestAt: string|null; hasVerified: boolean; videoCodec: string; container: string; audioCodec: string; representativeId: string; settings: EncodeSettings }
+  interface Group { id: string; title: string; fingerprint: string; postCount: number; likeCount: number; latestAt: string|null; hasVerified: boolean; videoCodec: string; container: string; audioCodec: string; representativeId: string; settings: EncodeSettings; authorName?: string }
   let items = $state<Group[]>([]); let loading = $state(false); let error = $state(''); let notice = $state('');
-  let q = $state(''); let sort = $state<'popular'|'new'>('popular'); let pageSize = $state(20);
+  let q = $state(''); let sort = $state<'popular'|'new'>('popular'); let pageSize = $state(20); let measured = $state<'all'|'with'|'without'>('all');
   let codecs = $state<Record<string, boolean>>({}); let cursor = $state<string|null>(null); let hasMore = $state(false); let searched = $state(false);
   let authenticated = $state(false);
   let browserFavs = $state<Set<string>>(new Set());
@@ -42,6 +42,7 @@
       if (q.trim()) u.set('q', q.trim()); // 264.A/265.B: URLに残すのは検索語だけ
       const sel = Object.entries(codecs).filter(([,v]) => v).map(([k]) => k);
       if (sel.length) u.set('codec', sel.join(','));
+      if (measured !== 'all') u.set('measured', measured); // 709.A 実測値の有無で絞り込み
       if (!reset && cursor) u.set('cursor', cursor);
       const res = await fetch(`/api/presets?${u}`);
       const body = await res.json().catch(() => ({}));
@@ -62,6 +63,7 @@
 <form onsubmit={(e) => { e.preventDefault(); void load(true); }} style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:end">
   <label style="flex:1;min-width:200px">検索 <input bind:value={q} placeholder="タイトル・説明・コーデックなど" style="width:100%" /></label>
   <label>並び順 <select bind:value={sort}><option value="popular">人気順</option><option value="new">新着順</option></select></label>
+  <label>実測値 <select bind:value={measured}><option value="all">すべて</option><option value="with">実測値あり</option><option value="without">実測値なし</option></select></label>
   <label>表示件数 <select bind:value={pageSize} onchange={() => { try { localStorage.setItem('bvth-page-size', String(pageSize)); } catch {} void load(true); }}><option>20</option><option>50</option><option>100</option></select></label>
   <button type="submit"><span class="material-symbols-rounded">search</span> 検索する</button>
 </form>
@@ -76,7 +78,7 @@
 <ul style="list-style:none;padding:0">
   {#each items as g (g.fingerprint)}
     <li class="panel"><a href={`/presets/${g.representativeId}`} style="font-weight:700">{g.title}</a>
-      <span class="hint"> {g.videoCodec} / {g.container} / {g.audioCodec} ・ 投稿{g.postCount}件 ・ いいね{g.likeCount ?? 0}件 {#if g.hasVerified}・認証済み投稿あり{/if}</span>
+      <span class="hint"> {g.videoCodec} / {g.container} / {g.audioCodec} ・ 投稿{g.postCount}件 ・ いいね{g.likeCount ?? 0}件 {#if g.hasVerified}・認証済み投稿あり{/if} ・ 投稿者: {g.authorName ?? 'ゲスト'}</span>
       <p style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
         <a class="btn" href={`/?preset=${g.representativeId}`}><span class="material-symbols-rounded">movie</span> この設定でエンコード</a>
         <PresetActions

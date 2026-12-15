@@ -38,7 +38,7 @@
     const on = () => { offline = false; notice = 'オンラインに戻りました。'; setTimeout(() => (notice = ''), 4000); };
     const off = () => { offline = true; };
     addEventListener('online', on); addEventListener('offline', off);
-    if ('serviceWorker' in navigator && import.meta.env.PROD) navigator.serviceWorker.register('/sw.js').catch(() => {});
+    // service workerはSvelteKitが自動登録する（src/service-worker.ts）。
     return () => { removeEventListener('online', on); removeEventListener('offline', off); };
   });
 </script>

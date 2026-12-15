@@ -8,6 +8,8 @@
   import { AUDIO_BITRATE_CANDIDATES, CODECS, FRAMERATE_CANDIDATES, autoTitle, bitrateRange, clampKbps, clampQuantizer, defaultAudioForContainer, defaultBitrateKbps, evenRound, makeDefaultSettings, parseSettingsJson, sanitizeFilename, type ContainerId, type EncodeSettings } from '$lib/settings';
   import { currentDeviceHints, exceedsFfmpegLimit, isResultExpired, maxQueueItems, resultExpiresAt } from '$lib/queueLimits';
   import { deleteAllDrafts, deleteDraft, listDrafts, saveDraft, type DraftListItem, type MeasuredValue } from '$lib/drafts';
+  import { MEASURED_UNITS, isLargerThanSource, parseMeasuredInput, summarizeMeasuredClient, type MeasuredUnitId } from '$lib/measured';
+  import { formatBytes } from '$lib/format';
 
   interface Meta { width: number; height: number; duration: number; fps: number; audioChannels?: number; audioTracks?: number }
   interface QueueItem { id: string; file: File; url: string; meta?: Meta; error?: string; route: 'normal' | 'ffmpeg'; routeReason?: string; sample?: boolean; status: 'waiting' | 'processing' | 'done' | 'skipped' | 'failed' }
@@ -43,7 +45,7 @@
   let guestId = $state('');
   let captchaToken = $state('');
   let authenticated = $state(false);
-  let features = $state<{ turnstile: boolean; turnstileSiteKey: string | null }>({ turnstile: false, turnstileSiteKey: null });
+  let features = $state<{ turnstile: boolean; turnstileSiteKey: string | null; capacity?: { known: boolean; guestStopped: boolean } | null }>({ turnstile: false, turnstileSiteKey: null });
   let remainingPosts = $state<number | null>(null);
   // AI提案・診断（109.B/110.A/108.B/135.A）。履歴は残さない（447.A/543.A）。
   let aiPurpose = $state('画質と容量のバランス');
@@ -65,6 +67,9 @@
   let postDescription = $state('');
   let postSettings = $state<EncodeSettings>(makeDefaultSettings());
   let postMeasured = $state<MeasuredValue[]>([]);
+  let measuredInput = $state('');
+  let measuredUnit = $state<MeasuredUnitId>('MiB');
+  let measuredInputError = $state('');
   let editingDraftId = $state('');
   let draftItems = $state<DraftListItem[]>([]);
   let draftNotice = $state('');
@@ -189,6 +194,35 @@
       try { const fr = await (vt as unknown as { computeFrameRate?: () => Promise<number> }).computeFrameRate?.(); if (fr && fr > 0) fps = fr; } catch {}
       return { width, height, duration, fps, audioChannels, audioTracks: audioTracks.length };
     } catch { return undefined; }
+  }
+  // 732.A: フォルダをドロップしたら中のファイルを取り込む（入れ子フォルダも辿る）。
+  async function filesFromDrop(dt: DataTransfer | null): Promise<File[]> {
+    if (!dt) return [];
+    const entries = Array.from(dt.items ?? [])
+      .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
+      .filter((e): e is FileSystemEntry => Boolean(e));
+    if (!entries.length) return Array.from(dt.files ?? []);
+    const out: File[] = [];
+    const walk = async (entry: FileSystemEntry): Promise<void> => {
+      if (entry.isFile) {
+        const file = await new Promise<File | null>((resolve) =>
+          (entry as FileSystemFileEntry).file(resolve, () => resolve(null))
+        );
+        if (file) out.push(file);
+      } else if (entry.isDirectory) {
+        const reader = (entry as FileSystemDirectoryEntry).createReader();
+        // readEntriesは分割して返ることがあるため空になるまで読む。
+        for (;;) {
+          const batch = await new Promise<FileSystemEntry[]>((resolve) =>
+            reader.readEntries(resolve, () => resolve([]))
+          );
+          if (!batch.length) break;
+          for (const child of batch) await walk(child);
+        }
+      }
+    };
+    for (const entry of entries) await walk(entry);
+    return out.length ? out : Array.from(dt.files ?? []);
   }
   async function addFiles(list: FileList | File[] | null, options: { sample?: boolean } = {}) {
     if (!list?.length) return;
@@ -412,7 +446,7 @@
     postTitle = postSettings.name.trim() || autoTitle(postSettings, { width: effW, height: effH, fps: effFps });
     postDescription = '';
     // 246.A: 完了画面から投稿へ進んだとき実測値は自動で入る。消すこともできる。
-    postMeasured = results.filter(r => !r.sample).map(r => ({ sizeBytes: r.size }));
+    postMeasured = results.filter(r => !r.sample).map(r => ({ sizeBytes: r.size, sourceSizeBytes: r.srcSize }));
     editingDraftId = '';
     postStep = 'edit';
     draftNotice = ''; draftError = '';
@@ -473,6 +507,14 @@
       refreshDrafts();
       draftNotice = '下書きをすべて削除しました。';
     } catch (e) { draftError = `下書きを削除できませんでした: ${(e as Error).message}`; }
+  }
+  function addMeasured() {
+    // 355.A: 自動で入った分以外も手で入れられる。357.A/510.A/715.A: 単位を選んで小数入力。
+    const bytes = parseMeasuredInput(measuredInput, measuredUnit);
+    if (bytes === null) { measuredInputError = '実測値は0より大きい数で入力してください（0は入力できません）。'; return; }
+    measuredInputError = '';
+    postMeasured = [...postMeasured, { sizeBytes: bytes }];
+    measuredInput = '';
   }
   function validatePost(): string {
     if (postTitle.trim().length > 100) return '投稿タイトルは100文字までです。';
@@ -673,9 +715,9 @@
   <div class="panel" role="region" aria-label="ファイル選択"
     ondragover={(e) => { e.preventDefault(); dragging = true; }}
     ondragenter={() => dragDepth++} ondragleave={() => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dragging = false; }}
-    ondrop={(e) => { e.preventDefault(); dragging = false; dragDepth = 0; void addFiles(e.dataTransfer?.files ?? null); }}
+    ondrop={(e) => { e.preventDefault(); dragging = false; dragDepth = 0; void filesFromDrop(e.dataTransfer).then((files) => addFiles(files)); }}
     style="border-style:dashed;outline:{dragging ? '3px solid var(--accent)' : 'none'}">
-    <p>{dragging ? 'ここにドロップしてください' : 'ファイルをドラッグ＆ドロップ、貼り付け、またはボタンから選んでください。フォルダをドロップした場合は中のファイルを取り込みます（次段階で完全対応）。'}</p>
+    <p>{dragging ? 'ここにドロップしてください' : 'ファイルをドラッグ＆ドロップ、貼り付け、またはボタンから選んでください。フォルダをドロップした場合は中のファイルを取り込みます。'}</p>
     <label>ファイルを選ぶ <input type="file" accept="video/*,audio/*,.mkv,.mov,.webm,.mp4" multiple onchange={(e) => void addFiles(e.currentTarget.files)} /></label>
     <p style="display:flex;gap:.6rem;flex-wrap:wrap">
       <button class="secondary" type="button" disabled={sampleLoading || encoding} onclick={() => void loadSample('trial')}><span class="material-symbols-rounded">play_circle</span> 試用サンプル動画で試す</button>
@@ -912,11 +954,35 @@
       <label for="pname">設定名（最大50文字）</label>
       <input id="pname" maxlength="50" bind:value={postSettings.name} style="width:100%" />
       <p class="hint">設定: {autoTitle(postSettings, { width: effW, height: effH, fps: effFps })}</p>
+      <h3>実測値（出力容量）</h3>
       {#if postMeasured.length}
-        <h3>実測値（出力容量）</h3>
         {#each postMeasured as m, i}
-          <p>{fmtSize(m.sizeBytes)} <button class="secondary" type="button" onclick={() => (postMeasured = postMeasured.filter((_, j) => j !== i))}>消す</button></p>
+          <p>{formatBytes(m.sizeBytes)}
+            {#if isLargerThanSource(m.sizeBytes, m.sourceSizeBytes)}<span class="warn" role="status">元ファイル（{formatBytes(m.sourceSizeBytes)}）より大きい実測値です。</span>{/if}
+            <button class="secondary" type="button" onclick={() => (postMeasured = postMeasured.filter((_, j) => j !== i))}>消す</button></p>
         {/each}
+        {@const ms = summarizeMeasuredClient(postMeasured)}
+        <p class="hint">合計 {formatBytes(ms.totalBytes)} / 平均 {formatBytes(ms.averageBytes)}（{ms.count}件）</p>
+      {:else}
+        <p class="hint">実測値は任意です。エンコード結果から自動で入るほか、手でも入れられます。</p>
+      {/if}
+      <p style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:end">
+        <label>実測値を手で追加
+          <input type="number" min="0" step="any" bind:value={measuredInput} placeholder="例: 12.5" style="width:9rem" />
+        </label>
+        <label>単位
+          <select bind:value={measuredUnit}>
+            {#each MEASURED_UNITS as u}<option value={u.id}>{u.label}</option>{/each}
+          </select>
+        </label>
+        <button class="secondary" type="button" onclick={addMeasured}>実測値を追加する</button>
+      </p>
+      {#if measuredInputError}<p class="err" role="alert">{measuredInputError}</p>{/if}
+      {#if features.capacity && !features.capacity.known}
+        <p class="warn" role="status">容量を確認できないため、投稿を一時停止しています。</p>
+      {:else if features.capacity?.guestStopped && !authenticated}
+        <!-- 279.A/280.A: 停止中だと出し、ログインすれば投稿できると案内する -->
+        <p class="warn" role="status">容量の残量が少ないため、ゲスト投稿を停止中です。OpenRouterでログインすれば投稿できます。</p>
       {/if}
       {#if features.turnstile && features.turnstileSiteKey && !authenticated}
         <div class="panel" aria-label="Bot対策の確認">
@@ -952,7 +1018,11 @@
       <p><strong>{postTitle.trim() || autoTitle(postSettings, { width: effW, height: effH, fps: effFps })}</strong></p>
       {#if postDescription.trim()}<p>{postDescription.trim()}</p>{/if}
       <p class="hint">設定: {autoTitle(postSettings, { width: effW, height: effH, fps: effFps })} / 投稿区分: {authenticated ? 'OpenRouter認証済み' : '未認証ゲスト'}</p>
-      {#if postMeasured.length}<p class="hint">実測値: {postMeasured.map(m => fmtSize(m.sizeBytes)).join('、')}</p>{/if}
+      {#if postMeasured.length}
+        <p class="hint">実測値: {postMeasured.map(m => formatBytes(m.sizeBytes)).join('、')}
+          （合計 {formatBytes(summarizeMeasuredClient(postMeasured).totalBytes)} / 平均 {formatBytes(summarizeMeasuredClient(postMeasured).averageBytes)}）</p>
+        {#if postMeasured.some(m => isLargerThanSource(m.sizeBytes, m.sourceSizeBytes))}<p class="warn" role="status">元ファイルより大きい実測値が含まれています。</p>{/if}
+      {/if}
       <p class="hint">環境情報: {webCodecsSupported ? 'WebCodecs対応ブラウザ' : 'WebCodecs非対応ブラウザ（ffmpeg.wasm経路）'}</p>
       <details><summary>設定JSON</summary><pre style="white-space:pre-wrap">{JSON.stringify(postSettings, null, 2)}</pre></details>
       <p class="hint">確認画面では直せません。直す場合は前の画面に戻ってください。</p>

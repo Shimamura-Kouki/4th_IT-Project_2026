@@ -20,6 +20,8 @@ export interface PresetPostRow {
 	fingerprint: string;
 	author_type: 'guest' | 'openrouter';
 	author_hash: string | null;
+	/** 567.A: 投稿者表示名（OpenRouter表示名）。ゲスト・旧投稿はnull。 */
+	author_name?: string | null;
 	created_at: string;
 	updated_at: string | null;
 	group_first_at?: string;
@@ -165,8 +167,42 @@ export function parsePositiveInt(v: string | null, def: number, min: number, max
 }
 
 export function makeGuestHash() {
-	// DB未設定/簡易段階用。認証済み投稿は次段階でサーバー検証済みIDのハッシュに置き換える。
+	// ランダムなゲスト識別子用（通常のゲスト投稿はブラウザIDのハッシュを使う）。
 	return createHash('sha256').update(randomBytes(16)).digest('hex');
+}
+
+
+/** 567.A: 投稿者の表示名。ゲストは「ゲスト」、認証済みで名前が無い旧投稿は「認証済みユーザー」。 */
+export function authorDisplayName(authorType: string, authorName?: string | null): string {
+	if (authorType !== 'openrouter') return 'ゲスト';
+	const name = typeof authorName === 'string' ? authorName.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+	return name || '認証済みユーザー';
+}
+
+/** 実測値1件（248.B: 出力容量のみ。249.B: 所要時間は入れない）。バイト数で保存する（251.A）。 */
+export interface MeasuredInput { sizeBytes: number }
+
+/**
+ * 投稿リクエストの実測値を検証する。件数上限なし（358.A）・大きさ上限なし（718.A）だが、
+ * 0以下・非整数は受け付けない（716.A）。未指定は空。
+ */
+export function normalizeMeasured(input: unknown): MeasuredInput[] {
+	if (input === undefined || input === null) return [];
+	if (!Array.isArray(input)) throw err('invalid_measured', '実測値の形式が不正です。');
+	return input.map((m) => {
+		const v = m && typeof m === 'object' ? (m as Record<string, unknown>).sizeBytes : m;
+		if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) {
+			throw err('invalid_measured', '実測値は0より大きいバイト数で指定してください。');
+		}
+		return { sizeBytes: v };
+	});
+}
+
+/** 722.B: 実測値の合計と平均。 */
+export function summarizeMeasured(values: Array<{ sizeBytes: number }>) {
+	const count = values.length;
+	const totalBytes = values.reduce((a, v) => a + v.sizeBytes, 0);
+	return { count, totalBytes, averageBytes: count ? Math.round(totalBytes / count) : 0 };
 }
 
 export function publicPreset(row: PresetPostRow) {
@@ -180,6 +216,8 @@ export function publicPreset(row: PresetPostRow) {
 		audioCodec: row.audio_codec,
 		container: row.container,
 		authorType: row.author_type,
+		// 567.A: 表示名のみ公開し、内部識別子（author_hash）は公開しない（44.A）。
+		authorName: authorDisplayName(row.author_type, row.author_name),
 		fingerprint: row.fingerprint,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
@@ -225,6 +263,20 @@ CREATE TABLE IF NOT EXISTS preset_posts (
 );
 ALTER TABLE preset_posts ADD COLUMN IF NOT EXISTS is_edit_derived BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE preset_posts ADD COLUMN IF NOT EXISTS edited_from_id UUID;
+ALTER TABLE preset_posts ADD COLUMN IF NOT EXISTS author_name TEXT;
+CREATE TABLE IF NOT EXISTS preset_measured_values (
+  id UUID PRIMARY KEY,
+  post_id UUID NOT NULL,
+  size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS preset_measured_values_post_idx ON preset_measured_values (post_id, position);
+CREATE TABLE IF NOT EXISTS capacity_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  guest_stopped BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE INDEX IF NOT EXISTS preset_posts_fingerprint_created_idx ON preset_posts (fingerprint, created_at DESC);
 CREATE INDEX IF NOT EXISTS preset_posts_created_idx ON preset_posts (created_at DESC);
 CREATE INDEX IF NOT EXISTS preset_posts_codec_idx ON preset_posts (video_codec);
@@ -314,6 +366,10 @@ export async function cleanupOrphanGroupData(sql: Sql) {
 	);
 	await sql.query(
 		`DELETE FROM likes WHERE fingerprint NOT IN (SELECT fingerprint FROM preset_posts)`
+	);
+	// 実測値も投稿が消えたら残さない（物理削除に追随）。
+	await sql.query(
+		`DELETE FROM preset_measured_values WHERE post_id NOT IN (SELECT id FROM preset_posts)`
 	);
 }
 
