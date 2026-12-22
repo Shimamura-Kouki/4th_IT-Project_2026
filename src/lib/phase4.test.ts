@@ -57,11 +57,11 @@ describe('段階4: 実測値（170.B/248.B/251.A/716.A/722.B）', () => {
 	});
 });
 
-describe('段階4: 投稿者表示名（567.A）', () => {
-	it('ゲストは「ゲスト」、認証済みは表示名、名前なし旧投稿は認証済みユーザー', () => {
+describe('投稿者表示（906.B）', () => {
+	it('ゲストは「ゲスト」、認証済みは名前を出さず「OpenRouter認証済み」', () => {
 		expect(authorDisplayName('guest', null)).toBe('ゲスト');
-		expect(authorDisplayName('openrouter', '  島  ')).toBe('島');
-		expect(authorDisplayName('openrouter', null)).toBe('認証済みユーザー');
+		expect(authorDisplayName('openrouter', '  島  ')).toBe('OpenRouter認証済み');
+		expect(authorDisplayName('openrouter', null)).toBe('OpenRouter認証済み');
 	});
 });
 

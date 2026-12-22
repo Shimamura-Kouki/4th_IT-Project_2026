@@ -172,11 +172,11 @@ export function makeGuestHash() {
 }
 
 
-/** 567.A: 投稿者の表示名。ゲストは「ゲスト」、認証済みで名前が無い旧投稿は「認証済みユーザー」。 */
-export function authorDisplayName(authorType: string, authorName?: string | null): string {
+/** 906.B: 投稿者表示は「OpenRouter認証済み」のみ（567.A/904.Aを上書き）。ゲストは「ゲスト」。 */
+export function authorDisplayName(authorType: string, _authorName?: string | null): string {
 	if (authorType !== 'openrouter') return 'ゲスト';
-	const name = typeof authorName === 'string' ? authorName.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
-	return name || '認証済みユーザー';
+	// 906.B: 名前は表示しない（567.A/904.Aを上書き）。
+	return 'OpenRouter認証済み';
 }
 
 /** 実測値1件（248.B: 出力容量のみ。249.B: 所要時間は入れない）。バイト数で保存する（251.A）。 */
@@ -216,7 +216,7 @@ export function publicPreset(row: PresetPostRow) {
 		audioCodec: row.audio_codec,
 		container: row.container,
 		authorType: row.author_type,
-		// 567.A: 表示名のみ公開し、内部識別子（author_hash）は公開しない（44.A）。
+		// 906.B: 表示は「OpenRouter認証済み」のみ。内部識別子（author_hash）は公開しない（44.A）。
 		authorName: authorDisplayName(row.author_type, row.author_name),
 		fingerprint: row.fingerprint,
 		createdAt: row.created_at,

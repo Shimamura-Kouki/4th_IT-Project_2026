@@ -1,7 +1,7 @@
 // 旧形式移行・隔離（#14、74.A）。
 // - 取得時の遅延移行: 旧形式の投稿を取得したときにその投稿だけ移行する。バッチ一括移行はしない。
 // - 移行に失敗すれば隔離する（561.A: 専用の置き場 preset_quarantine に分ける）。
-// - 隔離した投稿は管理者ページで見られ（562.A）、管理者が消せて（830.A）、通常の投稿へ戻せる（831.A）。
+// - 隔離した投稿は管理者ページで見られ（562.A）、管理者が消せる（830.A）。復旧は移行成功時のみで、手動復旧はない（902.A）。
 import { CODECS, SETTINGS_VERSION, type EncodeSettings } from '$lib/settings';
 import { err, normalizeSettings, presetFingerprint, type PresetPostRow } from './presets';
 
@@ -194,8 +194,8 @@ export async function ensureMigratedPostById(sql: Sql, id: string): Promise<Pres
 }
 
 /**
- * 831.A: 隔離した投稿を通常の投稿へ戻す。
- * 戻すときに移行を試み、移行できなければ隔離のままにして理由を返す。
+ * 902.A: 隔離した投稿の復旧は移行が成功した場合のみ（手動復旧の入口は付けない）。
+ * 移行を試み、できなければ隔離のままにして理由を返す。
  */
 export async function restoreQuarantinedPost(sql: Sql, quarantineId: string): Promise<PresetPostRow> {
 	const rows = (await sql.query('SELECT * FROM preset_quarantine WHERE id = $1::uuid LIMIT 1', [quarantineId])) as QuarantineRow[];

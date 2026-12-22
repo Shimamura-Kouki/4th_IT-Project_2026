@@ -165,9 +165,12 @@ export const isAdmin = (session: Session) => Boolean(adminConfigured() && sessio
 export function publicSession(session: Session | null) {
 	return {
 		authenticated: Boolean(session),
-		// 識別子は公開しない（5.A 投稿者表示は表示名のみ）。
-		user: session ? { name: session.name } : null,
-		admin: Boolean(session && isAdmin(session))
+		// 906.B: 投稿者表示は名前ではなくOpenRouter認証済み。識別子は公開しない。
+		user: session ? { name: null } : null, // 906.B: 表示名は出さない
+		admin: Boolean(session && isAdmin(session)),
+		// 893.A/910.A: OAuthで取得したキーもクラウドAI/ヘルプAIに使えるよう、認証済み本人へだけ返す。
+		hasKey: Boolean(session?.key),
+		key: session?.key ?? null
 	};
 }
 

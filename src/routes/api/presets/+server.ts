@@ -240,7 +240,7 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 			}
 			authorType = 'openrouter';
 			authorHash = hashUserId(session.userId);
-			authorName = session.name;
+			authorName = null; // 906.B: 表示名は保存・表示しない
 			// 281.A: 容量は投稿のたびに確認する（確認不能時は全員停止 283.B）。
 			await assertCapacityForPost(sql, 'openrouter');
 			quota = await consumePostQuota(sql, `auth:${authorHash}`, 'openrouter');

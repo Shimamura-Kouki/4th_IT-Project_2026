@@ -26,6 +26,7 @@ export const aiState = $state({
   provider: 'cloud' as AiProvider,
   cloudModel: DEFAULT_CLOUD_MODEL,
   hasApiKey: false,
+  hasOAuthKey: false, // 893.A/910.A: OAuthで得たキー
   apiKeyTail: '',
   encryptedSaved: false,
   locked: false, // 暗号化保存はあるが未復号（パスフレーズ入力待ち）
@@ -72,6 +73,17 @@ export async function initAiState(): Promise<void> {
     aiState.localConsented = localStorage.getItem(LOCAL_CONSENT_KEY) === '1';
   } catch { /* 壊れた保存設定は安全な初期値で続行（#8） */ }
   aiState.encryptedSaved = Boolean(loadEncryptedBlob());
+  // 893.A/910.A: OAuthで得たキーは手入力なしでクラウドAIに使える。手入力キーがあればそちらを優先する。
+  try {
+    const s = await fetch('/api/auth/openrouter/session');
+    if (s.ok) {
+      const b = await s.json() as { authenticated?: boolean; hasKey?: boolean; key?: string | null };
+      if (b.authenticated && b.hasKey && b.key) {
+        aiState.hasOAuthKey = true;
+        if (!credentials) setCredentials({ apiKey: b.key }, false);
+      }
+    }
+  } catch { /* 未ログイン・オフラインでは手入力キーだけを使う */ }
   // 68.A: 同じブラウザセッション中はタブを閉じても再入力不要にする。
   const session = await loadSessionCredentials().catch(() => null);
   if (session) setCredentials(session, false);

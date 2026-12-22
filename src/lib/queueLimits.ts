@@ -1,6 +1,5 @@
 // キューの上限（148.A: デバイス・解像度で変える）とフレームキュー制限（147.A）。
-// 数値そのものは仕様で決まっていないため、メモリ使用量の目安から決めた暫定値。
-// 運用で見直す前提で、ここに集約する。
+// 900.A: 現行値を採用（ファイル数 PC 3・5・10・20／モバイル半分切り捨て、フレーム 2・3・4・6・8）。
 
 export interface DeviceHints {
 	/** navigator.deviceMemory（GiB、取得できない環境では undefined） */
@@ -24,7 +23,7 @@ export function maxQueueItems(device: DeviceHints, width: number, height: number
 	const px = pixelCount(width, height);
 	// 解像度による基礎値: 4K級=3、1440p級=5、1080p級=10、それ以下=20
 	let base = px >= 3840 * 2160 * 0.75 ? 3 : px >= 2560 * 1440 * 0.75 ? 5 : px >= 1920 * 1080 * 0.75 ? 10 : 20;
-	if (device.mobile) base = Math.max(2, Math.floor(base / 2));
+	if (device.mobile) base = Math.max(1, Math.floor(base / 2)); // 911.B: 半分の切り捨て（1・2・5・10）
 	const mem = device.deviceMemoryGb;
 	if (typeof mem === 'number' && mem > 0) {
 		if (mem <= 2) base = Math.max(2, Math.floor(base / 2));

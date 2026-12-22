@@ -154,7 +154,7 @@ npm ci
 | --- | --- | --- |
 | Mediabunny | MPL-2.0 | 容器の読み書き |
 | @ffmpeg/ffmpeg / @ffmpeg/util | MIT | ffmpeg.wasm の読み込み用 |
-| @ffmpeg/core（FFmpeg 本体） | GPL-2.0-or-later | 対応外入力・WebCodecs非対応時のみ動的に読み込む。ソースは https://github.com/ffmpegwasm/ffmpeg.wasm および FFmpeg 本体 https://ffmpeg.org/ で入手できる |
+| @ffmpeg/core（FFmpeg 本体） | GPL-2.0-or-later | 対応外入力・WebCodecs非対応時のみ動的に読み込む。ライセンス全文は `static/licenses/ffmpeg-core-GPL-2.0.txt`（配信時は `/licenses/ffmpeg-core-GPL-2.0.txt`）に同梱。ソースは https://github.com/ffmpegwasm/ffmpeg.wasm および FFmpeg 本体 https://ffmpeg.org/ で入手できる |
 | 試用サンプル動画 `static/samples/sample-trial.mp4` | CC0 1.0 | Wikimedia Commons「Saltstraumen.ogv」（作者 Gestumblindi、ノルウェーの潮流）を720p・5秒に切り出して H.264+AAC に変換したもの。出典: https://commons.wikimedia.org/wiki/File:Saltstraumen.ogv |
 | テストパターン `static/samples/sample-test-pattern.mp4` | 自前生成 | ffmpeg の testsrc2 と sine で生成したもの |
 | アイコン | Google Icons（Material Symbols） | アイコンはこれのみを使う |

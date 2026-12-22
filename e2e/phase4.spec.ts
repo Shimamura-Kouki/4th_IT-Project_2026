@@ -71,3 +71,21 @@ test('オフラインでもエンコード画面が開く（service worker）', 
 		await context.setOffline(false);
 	}
 });
+
+test('896/898/901: 設定ページにAV1扱いがあり、下書き入口は再読み込み後も使え、ライセンス全文へリンクする', async ({ page }) => {
+	await page.goto('/settings');
+	await expect(page.getByText('ffmpeg経路でAV1が出力できないとき')).toBeVisible();
+	await expect(page.getByLabel(/自動で切り替える/)).toBeChecked();
+	await page.getByLabel(/エラーで知らせる/).check();
+	await page.reload();
+	await expect(page.getByLabel(/エラーで知らせる/)).toBeChecked();
+
+	await page.goto('/');
+	await page.reload();
+	await page.getByRole('button', { name: /投稿画面・下書き一覧/ }).click();
+	await expect(page.getByRole('heading', { name: /投稿画面/ })).toBeVisible();
+	await expect(page.getByText('下書きはありません。')).toBeVisible();
+
+	await page.goto('/help');
+	await expect(page.getByRole('link', { name: /ライセンス全文/ })).toBeVisible();
+});

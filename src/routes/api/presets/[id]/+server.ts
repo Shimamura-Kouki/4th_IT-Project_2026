@@ -2,6 +2,7 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import { randomUUID } from 'node:crypto';
 import { UUID_RE, errorResponse, readJsonBody, requireDb, requireSession, resolveActor } from '$lib/server/actor';
 import { getSession } from '$lib/server/auth';
+import { consumePostQuota, hashUserId } from '$lib/server/rateLimit';
 import {
 	cleanupOrphanGroupData,
 	err,
@@ -14,7 +15,6 @@ import {
 	summarizeMeasured,
 	type PresetPostRow
 } from '$lib/server/presets';
-import { hashUserId } from '$lib/server/rateLimit';
 import { ensureMigratedPost } from '$lib/server/migration';
 
 const DETAIL_SELECT = `SELECT p.*,
@@ -126,10 +126,16 @@ export const PUT: RequestHandler = async ({ params, cookies, request }) => {
 		const fingerprint = presetFingerprint(settings);
 
 		// 419.A: 何も変えずに編集したら、変更がないと知らせて止める。
-		if (fingerprint === row.fingerprint && title === row.title && (description ?? null) === (row.description ?? null)) {
-			throw err('no_changes', '変更がありません。設定・タイトル・説明のいずれかを変更してください。', 400);
+		// 890.B: タイトル・説明だけの変更は許可しない。設定変更時のみ編集できる。
+		if (fingerprint === row.fingerprint) {
+			if (title === row.title && (description ?? null) === (row.description ?? null)) {
+				throw err('no_changes', '変更がありません。設定を変更してください。', 400);
+			}
+			throw err('settings_change_required', 'タイトル・説明だけの変更は保存できません。エンコード設定を変更したときだけ編集できます。', 400);
 		}
 
+		// 891.A: 編集は投稿と同じレート制限をかける（検証を通った編集だけ回数を消費する）
+		await consumePostQuota(sql, `auth:${hash}`, 'openrouter');
 		const newId = randomUUID();
 		// 挿入・旧投稿削除・転送先更新を1文で行い、途中状態を残さない。
 		const rows = (await sql.query(
@@ -137,11 +143,12 @@ export const PUT: RequestHandler = async ({ params, cookies, request }) => {
 				INSERT INTO preset_posts (
 					id, title, description, version, video_codec, audio_codec, container, bitrate_mode,
 					quantizer, bitrate_kbps, audio_bitrate_kbps, width, height, framerate, settings_json,
-					fingerprint, author_type, author_hash, author_name, is_edit_derived, edited_from_id
+					fingerprint, author_type, author_hash, author_name, is_edit_derived, edited_from_id, created_at
 				) SELECT
 					$1::uuid, $2, $3, $4::int, $5, $6, $7, $8, $9::int, $10::int, $11::int, $12::int, $13::int, $14::double precision, $15::jsonb,
-					$16, 'openrouter', $17, $19, TRUE, $18::uuid
-				WHERE EXISTS (SELECT 1 FROM preset_posts WHERE id = $18::uuid AND author_hash = $17)
+					$16, 'openrouter', $17, $19, TRUE, $18::uuid, p.created_at
+				FROM preset_posts p
+				WHERE p.id = $18::uuid AND p.author_hash = $17
 				RETURNING *
 			),
 			del AS (
@@ -177,11 +184,11 @@ export const PUT: RequestHandler = async ({ params, cookies, request }) => {
 				fingerprint,
 				hash,
 				id,
-				row.author_name ?? null
+				null // 906.B: 表示名は引き継がない
 			]
 		)) as PresetPostRow[];
 		if (!rows.length) throw err('not_found', 'プリセットが見つかりません。', 404);
-		// 編集後も実測値を引き継ぐ（721.A: 投稿後に追加はできないが、編集で消えもしない）。
+		// 903.A: 実測値は編集後の投稿へ引き継ぐ。
 		await sql.query('UPDATE preset_measured_values SET post_id = $1::uuid WHERE post_id = $2::uuid', [newId, id]);
 		await cleanupOrphanGroupData(sql);
 		return json({ post: publicPreset(rows[0]), previousId: id });

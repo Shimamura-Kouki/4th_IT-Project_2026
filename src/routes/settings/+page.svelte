@@ -8,6 +8,7 @@
   } from '$lib/aiStore.svelte';
   import { cancelLocalLoad, deleteLocalModel, detectDevice, detectPromptApi, loadLocalModel, refreshLocalCache, unloadLocalAi } from '$lib/localAi';
   import AiExplain from '$lib/AiExplain.svelte';
+  import { loadAv1FfmpegErrorHandling, saveAv1FfmpegErrorHandling, type Av1FfmpegErrorHandling } from '$lib/av1Fallback';
 
   let msg = $state('');
   let errorMsg = $state('');
@@ -28,6 +29,8 @@
   let deletingAccount = $state(false);
   let accountDeleted = $state('');
   let localError = $state('');
+  // 896/905.B/908.A: ffmpeg経路でAV1出力がエラーになるときの扱い（既定は自動切替）。
+  let av1Handling = $state<Av1FfmpegErrorHandling>('auto');
 
   const filteredModels = $derived(
     modelQuery.trim()
@@ -37,6 +40,7 @@
   const tierRec = $derived(aiState.device ? recommendTier(aiState.device) : null);
 
   onMount(async () => {
+    av1Handling = loadAv1FfmpegErrorHandling();
     await initAiState();
     manualModel = aiState.cloudModel;
     await detectDevice();
@@ -241,6 +245,13 @@
   {#if aiUnavailableReason()}<p class="warn" role="status">{aiUnavailableReason()}</p>{/if}
 </section>
 
+<section class="panel" aria-labelledby="av1-h">
+  <h2 id="av1-h"><span class="material-symbols-rounded">movie</span> ffmpeg経路でAV1が出力できないとき</h2>
+  <p class="hint">ffmpeg.wasm経路（@ffmpeg/core）にはAV1エンコーダーが含まれていないため、この経路ではAV1で出力できません。そのときの扱いを選べます。</p>
+  <label style="font-weight:400"><input type="radio" name="av1-handling" checked={av1Handling === 'auto'} onchange={() => { av1Handling = 'auto'; saveAv1FfmpegErrorHandling('auto'); msg = 'AV1出力エラー時はVP9へ自動で切り替えるようにしました。'; }} /> 自動で切り替える（VP9で出力し、お知らせします）</label>
+  <label style="font-weight:400"><input type="radio" name="av1-handling" checked={av1Handling === 'manual'} onchange={() => { av1Handling = 'manual'; saveAv1FfmpegErrorHandling('manual'); msg = 'AV1出力エラー時はエラーで知らせ、切り替えはご自身で選ぶようにしました。'; }} /> エラーで知らせる（切り替えは自分で選ぶ）</label>
+</section>
+
 <section class="panel"><h2>ブラウザ保存データ</h2>
   <p><button onclick={clearLast}>前回使った設定を消す</button> <button class="secondary" onclick={clearBrowser}>ブラウザ保存データをまとめて消す</button></p></section>
 <section class="panel" aria-labelledby="account-h">
@@ -248,7 +259,7 @@
   <p class="hint">ログインは共通メニューから行えます。</p>
   {#if accountDeleted}<p class="ok" role="status">{accountDeleted}</p>{/if}
   {#if auth.authenticated}
-    <p role="status">ログイン中: {auth.user?.name ?? 'OpenRouter認証済み'}</p>
+    <p role="status">ログイン中: {'OpenRouter認証済み'}</p>
     {#if deleteStep === 0}
       <p><button class="secondary" type="button" onclick={() => (deleteStep = 1)}>
         <span class="material-symbols-rounded">delete</span> アカウントを削除する</button></p>

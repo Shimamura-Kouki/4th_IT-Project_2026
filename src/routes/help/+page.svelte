@@ -33,7 +33,7 @@
   ];
   const filtered = $derived(q.trim() ? sections.filter((s) => (s.title + s.body).toLowerCase().includes(q.trim().toLowerCase())) : sections);
 
-  // 202.B: APIキー未入力時は静的ヘルプだけ出し、AI欄自体を出さない。
+  // 894.A/910.A: キー入力済み（OAuthキー含む）またはローカルモデル保存済みのときだけヘルプAIを出す。未入力時は静的ヘルプのみ（202.B）。
   // 201.C: ローカルAIモデルが保存済みの場合もAI欄を出す。
   const localReady = $derived(aiState.localCached.light || aiState.localCached.standard || Boolean(aiState.localLoadedModelId));
   const showAi = $derived(aiState.hasApiKey || localReady);
@@ -48,8 +48,8 @@
   onMount(async () => {
     await initAiState();
     await detectDevice().catch(() => {});
-    // WebLLM本体は必要時だけ読み込む。ローカルAI選択時のみキャッシュを確認する。
-    if (aiState.provider === 'local') await refreshLocalCache().catch(() => {});
+    // 894.A: ローカルモデル保存済みでもヘルプAIを出すため、プロバイダによらずキャッシュを確認する。
+    await refreshLocalCache().catch(() => {});
     // 538.B: 問い合わせ時は画面やブラウザの情報を自動で付ける。
     contactUrl = contactIssueUrl({
       page: location.href,
@@ -140,6 +140,7 @@ ${sections.map((s) => `[#${s.id}] ${s.title}: ${s.body}`).join('\n')}`
 
 <section class="panel" aria-labelledby="contact-h">
   <h2 id="contact-h">問い合わせ</h2>
+  <p><a href="/licenses/ffmpeg-core-GPL-2.0.txt" target="_blank" rel="noreferrer">@ffmpeg/core ライセンス全文（GPL-2.0）</a></p>
   <p><a href={contactUrl} target="_blank" rel="noreferrer">問い合わせ（GitHub Issue）</a> ・ <a href="/">エンコード画面へ</a> ・ <a href="/presets">プリセット一覧へ</a></p>
   <p class="warn">問い合わせ先は公開の場です。APIキーや個人情報は書かないでください。画面やブラウザの情報（画面URL・ブラウザ・画面サイズ・言語・アプリの版）は自動で付きます。送信前にGitHubの画面で内容を確認できます。</p>
 </section>

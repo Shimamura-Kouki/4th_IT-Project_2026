@@ -1,12 +1,12 @@
-// 容量閾値（71.A/279.A/280.A/281.A/282.B/283.B/513.A/837.A）。
+// 容量閾値（71.A/279.A/280.A/281.A/282.B/283.B/513.A/837.A/887.B/912.A）
 // - 閾値はNeonストレージ使用量。残量20%未満でゲスト新規投稿を停止、30%まで回復したら自動再開（71.A）。
 // - 容量は投稿のたびに確認する（281.A）。確認できないときは全員の投稿を止める（282.B/283.B）。
 // - 残量は管理者ページを開いたときに取得して出す（513.A/837.A）。
 //
 // 使用量はPostgreSQLの pg_database_size(current_database()) で取得する。
-// ただし「上限（Neonプランのストレージ容量）」はDB接続だけでは分からないため、
-// 環境変数 NEON_STORAGE_LIMIT_BYTES（バイト数）で与える。未設定・取得失敗時は
-// 「確認できない」として全投稿を止める（283.B）。上限の決め方は要確認（質問として報告済み）。
+// 上限は Neon API から自動取得する（887.B/912.A）。環境変数 NEON_STORAGE_LIMIT_BYTES は使わない。
+// 取得に使うのは NEON_API_KEY（Project-scoped key）と NEON_PROJECT_ID のみ。
+// 未設定・取得失敗時は「確認できない」として全投稿を止める（283.B）。値は取得/設定しない。
 import { err } from './presets';
 
 type Sql = { query: (q: string, params?: unknown[]) => Promise<unknown> };
@@ -26,7 +26,7 @@ export interface CapacityStatus {
 	remainingRatio: number | null;
 	/** ヒステリシス適用後のゲスト停止状態。 */
 	guestStopped: boolean;
-	/** 確認不能の理由（管理者ページ表示用）。 */
+	/** 確認不能の理由（管理ページ表示用）。 */
 	reason: string | null;
 }
 
@@ -56,7 +56,7 @@ export function evaluateCapacity(
 			guestStopped: true,
 			reason:
 				limitBytes === null || !(limitBytes > 0)
-					? 'ストレージ上限（NEON_STORAGE_LIMIT_BYTES）が未設定のため残量を確認できません。'
+					? 'ストレージ上限をNeon APIから確認できません（NEON_API_KEY / NEON_PROJECT_ID が未設定、または取得に失敗しました）。'
 					: 'ストレージ使用量を取得できませんでした。'
 		};
 	}
@@ -68,18 +68,55 @@ export function evaluateCapacity(
 	return { known: true, usedBytes, limitBytes, remainingBytes, remainingRatio, guestStopped, reason: null };
 }
 
-export function storageLimitBytes(): number | null {
-	const raw = process.env.NEON_STORAGE_LIMIT_BYTES?.trim();
-	if (!raw) return null;
-	const n = Number(raw);
-	return Number.isSafeInteger(n) && n > 0 ? n : null;
+function parsePositiveIntLike(value: unknown): number | null {
+	const n = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+	return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+}
+
+/**
+ * 887.B/912.A: Neon API からストレージ上限（バイト）を自動取得する。
+ * 使うのは NEON_API_KEY と NEON_PROJECT_ID のみ。未設定/失敗時は null（=確認不能として全員停止）。
+ */
+export async function neonStorageLimitBytes(fetchFn: typeof fetch = fetch): Promise<number | null> {
+	const key = process.env.NEON_API_KEY?.trim();
+	const projectId = process.env.NEON_PROJECT_ID?.trim();
+	if (!key || !projectId) return null;
+	try {
+		const res = await fetchFn(`https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}`, {
+			headers: {
+				Authorization: `Bearer ${key}`,
+				Accept: 'application/json'
+			},
+			signal: AbortSignal.timeout(5000)
+		});
+		if (!res.ok) return null;
+		const data = (await res.json()) as any;
+		const project = data?.project ?? data;
+		// 912.A: project-scoped key + project id。上限は quota/settings から取得する。
+		const candidates = [
+			project?.branch_logical_size_limit_bytes,
+			project?.settings?.quota?.logical_size_bytes,
+			project?.quota?.logical_size_bytes,
+			project?.settings?.quota?.logical_size,
+			project?.quota?.logical_size,
+			project?.synthetic_storage_size_limit_bytes,
+			project?.logical_size_limit_bytes
+		];
+		for (const c of candidates) {
+			const n = parsePositiveIntLike(c);
+			if (n !== null) return n;
+		}
+		return null;
+	} catch {
+		return null;
+	}
 }
 
 /**
  * 現在の容量状態を取得し、ヒステリシス状態をDB（capacity_state）に保存する。
  * サーバーレスでも停止・再開の判定が共有されるよう、状態はプロセス内に持たない。
  */
-export async function getCapacityStatus(sql: Sql): Promise<CapacityStatus> {
+export async function getCapacityStatus(sql: Sql, fetchFn: typeof fetch = fetch): Promise<CapacityStatus> {
 	let usedBytes: number | null = null;
 	let wasGuestStopped = false;
 	try {
@@ -94,7 +131,8 @@ export async function getCapacityStatus(sql: Sql): Promise<CapacityStatus> {
 	} catch {
 		usedBytes = null;
 	}
-	const status = evaluateCapacity(usedBytes, storageLimitBytes(), wasGuestStopped);
+	const limitBytes = await neonStorageLimitBytes(fetchFn);
+	const status = evaluateCapacity(usedBytes, limitBytes, wasGuestStopped);
 	if (status.known && status.guestStopped !== wasGuestStopped) {
 		try {
 			await sql.query(
@@ -113,8 +151,8 @@ export async function getCapacityStatus(sql: Sql): Promise<CapacityStatus> {
  * 281.A: 投稿のたびに容量を確認する。
  * 確認不能なら全員停止（283.B）、ゲスト停止中ならゲストだけ止めてログインを案内する（279.A/280.A）。
  */
-export async function assertCapacityForPost(sql: Sql, authorType: 'guest' | 'openrouter'): Promise<CapacityStatus> {
-	const status = await getCapacityStatus(sql);
+export async function assertCapacityForPost(sql: Sql, authorType: 'guest' | 'openrouter', fetchFn: typeof fetch = fetch): Promise<CapacityStatus> {
+	const status = await getCapacityStatus(sql, fetchFn);
 	if (!status.known) {
 		throw Object.assign(
 			err('capacity_unknown', '容量を確認できないため、投稿を一時停止しています。しばらくしてからお試しください。', 503),
@@ -134,7 +172,7 @@ export async function assertCapacityForPost(sql: Sql, authorType: 'guest' | 'ope
 	return status;
 }
 
-/** 管理者ページ・エラー詳細に出してよい形（513.A）。 */
+/** 管理ページ・エラー詳細に出してよい形（513.A）。 */
 export function publicCapacity(status: CapacityStatus) {
 	return {
 		known: status.known,

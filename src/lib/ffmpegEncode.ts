@@ -11,6 +11,7 @@ import coreURL from '@ffmpeg/core?url';
 import wasmURL from '@ffmpeg/core/wasm?url';
 import { buildFfmpegArgs } from './ffmpegArgs';
 import { exceedsFfmpegLimit } from './queueLimits';
+import { av1FallbackSettings, loadAv1FfmpegErrorHandling, type Av1FfmpegErrorHandling } from './av1Fallback';
 import type { EncodeSettings } from './settings';
 
 export interface FfmpegEncodeResult {
@@ -63,6 +64,8 @@ export async function encodeWithFfmpeg(
 	settings: EncodeSettings,
 	options: {
 		srcAudioChannels?: number;
+		/** 896: AV1エラー時の扱い。未指定なら設定ページの保存値（既定は自動切替 905.B）。 */
+		av1ErrorHandling?: Av1FfmpegErrorHandling;
 		onProgress?: (progress: number) => void;
 		onNotice?: (message: string) => void;
 	} = {}
@@ -91,8 +94,9 @@ export async function encodeWithFfmpeg(
 	instance.on('progress', onProgress);
 	try {
 		await instance.writeFile(inputName, await fetchFile(file));
-		const run = async (includeSubtitles: boolean) => {
-			const plan = buildFfmpegArgs(settings, inputName, outputName, {
+		let effectiveSettings = settings;
+		const run = async (includeSubtitles: boolean, useSettings: EncodeSettings = effectiveSettings) => {
+			const plan = buildFfmpegArgs(useSettings, inputName, outputName, {
 				includeSubtitles,
 				srcAudioChannels: options.srcAudioChannels
 			});
@@ -102,7 +106,15 @@ export async function encodeWithFfmpeg(
 			const code = await instance.exec(plan.args);
 			return { code, notices: plan.notices };
 		};
-		let { code, notices } = await run(true);
+		let { code, notices } = await run(true).catch(async (e) => {
+			// 896/905.B: AV1出力エラー時は設定に従う。自動ならVP9へ切り替えて再試行し、知らせる。
+			const fallback = av1FallbackSettings(settings, options.av1ErrorHandling ?? loadAv1FfmpegErrorHandling());
+			if ((e as { code?: string }).code !== 'ffmpeg_codec_unsupported' || !fallback) throw e;
+			effectiveSettings = fallback;
+			options.onNotice?.('ffmpeg.wasm経路ではAV1で出力できないため、VP9へ自動で切り替えます（896）。');
+			const r = await run(true, fallback);
+			return { code: r.code, notices: [...r.notices, 'AV1で出力できないためVP9へ自動で切り替えました（896）。'] };
+		});
 		if (cancelRequested) throw Object.assign(new Error('キャンセルされました'), { code: 'cancelled' });
 		if (code !== 0) {
 			// 489.A: 引き継げない形式の字幕が原因の可能性があるため、字幕なしで1回だけ再試行し、知らせる。
@@ -126,10 +138,10 @@ export async function encodeWithFfmpeg(
 			mime: blob.type,
 			notices: ['ffmpeg.wasmで処理しました（通常経路より遅く、メモリを多く使います）。', ...notices],
 			effective: {
-				bitrateMode: settings.bitrateMode,
-				quantizer: settings.bitrateMode === 'quantizer' ? settings.quantizer : undefined,
-				bitrateKbps: settings.bitrateKbps,
-				audioCodec: settings.audioCodec
+				bitrateMode: effectiveSettings.bitrateMode,
+				quantizer: effectiveSettings.bitrateMode === 'quantizer' ? effectiveSettings.quantizer : undefined,
+				bitrateKbps: effectiveSettings.bitrateKbps,
+				audioCodec: effectiveSettings.audioCodec
 			}
 		};
 	} finally {

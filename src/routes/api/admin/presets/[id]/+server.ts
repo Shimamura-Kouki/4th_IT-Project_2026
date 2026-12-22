@@ -1,6 +1,6 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { randomUUID } from 'node:crypto';
-import { adminConfigured, getSession, isAdmin } from '$lib/server/auth';
+import { adminConfigured, getSession, isAdmin, verifyKey } from '$lib/server/auth';
 import { UUID_RE, errorResponse, readJsonBody, requireDb } from '$lib/server/actor';
 import { cleanupOldDeletionLogs, cleanupOrphanGroupData, err } from '$lib/server/presets';
 import { hashUserId } from '$lib/server/rateLimit';
@@ -25,6 +25,11 @@ export const DELETE: RequestHandler = async ({ cookies, params, request }) => {
 
 		const body = await readJsonBody(request).catch(() => ({}) as Record<string, unknown>);
 		const confirmTitle = typeof body.title === 'string' ? body.title : '';
+		// 909.B: 削除のたびにOpenRouterキーを再確認してから削除する。
+		const verified = await verifyKey(session.key);
+		if (!verified || !isAdmin(verified)) {
+			return json({ error: { code: 'admin_reverify_failed', message: 'OpenRouterキーの再確認に失敗したため削除できません。再ログインしてお試しください。' } }, { status: 403 });
+		}
 
 		const rows = (await sql.query('SELECT id, title FROM preset_posts WHERE id = $1::uuid LIMIT 1', [id])) as Array<{
 			id: string;

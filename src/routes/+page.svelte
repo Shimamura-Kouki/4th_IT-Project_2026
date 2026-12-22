@@ -10,9 +10,10 @@
   import { deleteAllDrafts, deleteDraft, listDrafts, saveDraft, type DraftListItem, type MeasuredValue } from '$lib/drafts';
   import { MEASURED_UNITS, isLargerThanSource, parseMeasuredInput, summarizeMeasuredClient, type MeasuredUnitId } from '$lib/measured';
   import { formatBytes } from '$lib/format';
+  import { detectSubtitlesInFile } from '$lib/subtitleDetect';
 
   interface Meta { width: number; height: number; duration: number; fps: number; audioChannels?: number; audioTracks?: number }
-  interface QueueItem { id: string; file: File; url: string; meta?: Meta; error?: string; route: 'normal' | 'ffmpeg'; routeReason?: string; sample?: boolean; status: 'waiting' | 'processing' | 'done' | 'skipped' | 'failed' }
+  interface QueueItem { id: string; file: File; url: string; meta?: Meta; error?: string; route: 'normal' | 'ffmpeg'; routeReason?: string; consentExempt?: boolean; sample?: boolean; status: 'waiting' | 'processing' | 'done' | 'skipped' | 'failed' }
   interface ResultItem { id: string; name: string; url: string; size: number; notices: string[]; effective: string; srcName: string; srcSize: number; completedAt: number; sample?: boolean; settings: EncodeSettings }
   interface SavedSetting { name: string; settings: EncodeSettings; savedAt: number }
 
@@ -235,20 +236,28 @@
         notices = [...notices, `キューの上限（${limit}件、この端末と解像度での上限）に達しているため追加しませんでした: ${file.name}`];
         continue;
       }
+      // 895.A/907.A: 通常経路で字幕を検出したら、警告・承諾なしで自動でffmpeg経路へ回す。
+      let subtitleRoute = false;
+      if (webCodecsSupported && meta) {
+        try { subtitleRoute = (await detectSubtitlesInFile(file)).length > 0; } catch { subtitleRoute = false; }
+      }
       // 144.B/145.B: Mediabunny対応外、またはWebCodecs非対応ならffmpeg.wasm経路
-      const useFfmpeg = !webCodecsSupported || !meta;
-      const routeReason = !webCodecsSupported
-        ? 'WebCodecs非対応ブラウザのためffmpeg.wasmで処理します（145.B）'
-        : !meta
-          ? 'Mediabunnyで解析できない形式のためffmpeg.wasmで処理します（144.B）'
-          : undefined;
+      const useFfmpeg = !webCodecsSupported || !meta || subtitleRoute;
+      const routeReason = subtitleRoute
+        ? '字幕を検出したためffmpeg.wasmで処理します（895.A）'
+        : !webCodecsSupported
+          ? 'WebCodecs非対応ブラウザのためffmpeg.wasmで処理します（145.B）'
+          : !meta
+            ? 'Mediabunnyで解析できない形式のためffmpeg.wasmで処理します（144.B）'
+            : undefined;
       // 157.A: ffmpeg.wasm経路は2GBまで。通常経路は制限なし（155修正）
       const error = useFfmpeg && exceedsFfmpegLimit(file.size)
         ? 'ffmpeg.wasm経路では入力ファイルは2GBまでです。このファイルは上限を超えているため処理できません（157.A）。'
         : undefined;
-      const item: QueueItem = { id: crypto.randomUUID(), file, url: URL.createObjectURL(file), meta, error, route: useFfmpeg ? 'ffmpeg' : 'normal', routeReason, sample: options.sample, status: 'waiting' };
+      const item: QueueItem = { id: crypto.randomUUID(), file, url: URL.createObjectURL(file), meta, error, route: useFfmpeg ? 'ffmpeg' : 'normal', routeReason, consentExempt: subtitleRoute, sample: options.sample, status: 'waiting' };
       queue = [...queue, item];
-      if (routeReason && !error) notices = [...notices, `${file.name}: ${routeReason}。開始前に遅い・重い旨の警告と承諾を確認します。`];
+      if (routeReason && !error && !subtitleRoute) notices = [...notices, `${file.name}: ${routeReason}。開始前に遅い・重い旨の警告と承諾を確認します。`];
+      else if (subtitleRoute && !error) notices = [...notices, `${file.name}: ${routeReason}。`];
       if (!selectedId) selectedId = item.id;
     }
     if (!bitrateTouched && firstMeta) settings.bitrateKbps = defaultBitrateKbps(effW, effH, effFps, settings.videoCodec);
@@ -314,7 +323,8 @@
     return item.route === 'ffmpeg' ? encodeOneFfmpeg(item, jobId, useSettings) : encodeOneNormal(item, jobId, useSettings);
   }
   async function confirmFfmpegUse(items: QueueItem[]): Promise<boolean> {
-    const ffmpegItems = items.filter(q => q.route === 'ffmpeg');
+    // 907.A: 字幕検出による自動経路は警告・承諾を挟まない。
+    const ffmpegItems = items.filter(q => q.route === 'ffmpeg' && !q.consentExempt);
     if (!ffmpegItems.length || ffmpegConsented) return true;
     // 144.B: 使う前に遅い・重い旨を警告して、承諾してから使う
     const ok = confirm(
@@ -330,7 +340,7 @@
     const targets = queue.filter(q => !q.error && q.status === 'waiting');
     if (!targets.length) return;
     if (!(await confirmFfmpegUse(targets))) {
-      queue = queue.map(q => q.route === 'ffmpeg' && q.status === 'waiting' ? { ...q, status: 'skipped' as const } : q);
+      queue = queue.map(q => q.route === 'ffmpeg' && !q.consentExempt && q.status === 'waiting' ? { ...q, status: 'skipped' as const } : q);
       notices = [...notices, 'ffmpeg.wasmの使用を承諾しなかったため、対象ファイルを飛ばしました。'];
       if (!queue.some(q => !q.error && q.status === 'waiting')) return;
     }
@@ -910,15 +920,17 @@
       {#if paused}
         <button onclick={resumeEncode}><span class="material-symbols-rounded">play_arrow</span> 再開する</button>
       {:else}
-        <button class="secondary" onclick={pauseEncode}><span class="material-symbols-rounded">pause</span> 一時停止する</button>
+        <button class="secondary" disabled={currentRoute === 'ffmpeg'} onclick={pauseEncode}><span class="material-symbols-rounded">pause</span> 一時停止する</button>
       {/if}
       <button class="secondary" onclick={skipCurrent}><span class="material-symbols-rounded">skip_next</span> このファイルをスキップする</button>
       <button onclick={cancelEncode}><span class="material-symbols-rounded">stop</span> 残りをまとめてキャンセルする</button>
     </p>
-    <p class="hint">処理中でも次以降のファイルの順序は変えられます。一時停止は止めた所から再開できます（ffmpeg.wasm経路では一時停止できません）。</p>
+    <p class="hint">処理中でも次以降のファイルの順序は変えられます。一時停止は止めた所から再開できます。{#if currentRoute === 'ffmpeg'}ffmpeg.wasm経路では一時停止できないため、一時停止ボタンは無効です。スキップまたはキャンセルはできます（897.A）。{/if}</p>
   {:else}
     <button disabled={!queue.some(q => !q.error && q.status === 'waiting')} onclick={() => void startEncode()} style="font-size:1.1rem"><span class="material-symbols-rounded">play_arrow</span> エンコードを開始する</button>
     <span class="hint"> ファイルと設定が揃ったときだけ押せます。</span>
+    <p><button class="secondary" type="button" onclick={() => openPostPanel()}><span class="material-symbols-rounded">drafts</span> 投稿画面・下書き一覧</button>
+    <span class="hint"> 再読み込み直後でも下書きを開けます（898.A）。</span></p>
   {/if}
 </div>
 
